@@ -23,8 +23,7 @@ Semantics
   moves its ``updated_at``, as its priority may change.
 * Each video gets a scrape target without a donation count or watch date,
   so it is queued after all donated videos (see docs/8_scraper.md).
-  Targets that already exist keep their status and ranking; videos the
-  Research API already covers are not queued.
+  Targets that already exist keep their status and ranking.
 * The file is read and written in chunks, each committed on its own. The
   import can be repeated: a second run changes nothing, so an interrupted
   one is simply started again. The scraper may keep running meanwhile.
@@ -112,7 +111,6 @@ class Command(BaseCommand):
                 "videos_created",
                 "targets_created",
                 "already_queued",
-                "covered_by_api",
                 "marked_datapods",
             ),
             0,
@@ -167,7 +165,6 @@ class Command(BaseCommand):
         stats["videos_created"] += len(ids) - known
         stats["targets_created"] += result.created
         stats["already_queued"] += result.updated + result.unchanged
-        stats["covered_by_api"] += result.covered_by_api
 
     def _summary(
         self, stats: dict[str, int], examples: list[str], *, dry_run: bool
@@ -185,7 +182,4 @@ class Command(BaseCommand):
         self.stdout.write(f"Marked as Datapods: {stats['marked_datapods']}")
         self.stdout.write(f"Scrape targets created: {stats['targets_created']}")
         self.stdout.write(f"Already queued: {stats['already_queued']}")
-        self.stdout.write(
-            f"Skipped, Research API has the video: {stats['covered_by_api']}"
-        )
         self.stdout.write(self.style.SUCCESS("Import finished."))

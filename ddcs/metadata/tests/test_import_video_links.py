@@ -155,12 +155,13 @@ class ImportVideoLinksTests(TestCase):
 
         self.assertIn("Videos created: 1", output)
         self.assertIn("Already queued: 1", output)
-        self.assertIn("Skipped, Research API has the video: 1", output)
+        self.assertIn("Scrape targets created: 2", output)
         donated.refresh_from_db()
         self.assertEqual(donated.added_by, DataOrigins.DONATION)
         target = ScrapeTarget.objects.get(video=donated)
         self.assertEqual((target.status, target.occurrence_count), (Status.SUCCESS, 4))
-        self.assertFalse(ScrapeTarget.objects.filter(video=covered).exists())
+        # Research API infos are no reason to skip a video.
+        self.assertTrue(ScrapeTarget.objects.filter(video=covered).exists())
 
     def test_chunks_and_repeated_runs(self):
         self._write(*(f"{i}," for i in range(1, 8)))

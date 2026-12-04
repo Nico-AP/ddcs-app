@@ -16,15 +16,20 @@ that enter the database another way, mainly through data donations, have no
 Research API details. The scraper fills that gap by loading the public video
 page on tiktok.com and reading the data embedded in it.
 
-It does not try to cover every donated video. It scrapes what donors
-**watched, liked or bookmarked during the study period (2026-07-01 to
-2026-09-20)**, starting with the videos most donors interacted with.
+It scrapes every video a donor **watched, liked or bookmarked**, at any time,
+starting with the videos most donors interacted with recently. Videos the
+Research API delivered are scraped too: the page carries fields and a caption
+the API does not, and statistics of a later date. Every other video in the
+database can be queued in one go with `enqueue_all_videos` (see
+[Queueing](#1-queueing)).
+
+Until 2026-12, only videos with an interaction within the study period
+(2026-07-01 to 2026-09-20) and without Research API infos were queued; the
+targets of that time keep their status.
 
 | Scraped                                                                                   | Not scraped                                                     |
 |-------------------------------------------------------------------------------------------|-----------------------------------------------------------------|
-| Videos a donor watched, liked or bookmarked within the study period, **without** Research API infos | Videos the Research API already delivered             |
-|                                                                                           | Videos with interactions only outside the study period          |
-|                                                                                           | Videos that were only shared or commented on                    |
+| Videos a donor watched, liked or bookmarked, with or without Research API infos           | Videos that were only shared or commented on, unless queued with `enqueue_all_videos` |
 | The video's metadata, statistics and original caption                                     | Video files, cover images, comments                             |
 |                                                                                           | User pages (the code can fetch them, but nothing uses it)       |
 |                                                                                           | Translated captions and creator-written caption files           |
@@ -51,25 +56,25 @@ donation / management command        hourly Celery task
 A video is scraped only if it has a `ScrapeTarget` row.
 
 **Which videos are queued.** A video is queued if at least one donation shows
-it as **watched, liked or bookmarked** inside the **watch window**:
-2026-07-01 to 2026-09-20, both days included, in UTC (donated timestamps are
-parsed as UTC). The window is defined in
-[`scraper/config.py`](../ddcs/metadata/scraper/config.py)
-(`WATCH_WINDOW_START`, `WATCH_WINDOW_END`). The watch-history, liked-videos
-and video-bookmarks blueprints count, including their backup variants; shares
-and comments do not. This is the same rule as priority 3 of the
-[prioritised video API](4_metadata.md#prioritised-video-api). Videos that
-already have Research API infos are never queued.
+it as **watched, liked or bookmarked**, at any time (donated timestamps are
+parsed as UTC). The watch-history, liked-videos and video-bookmarks blueprints
+count, including their backup variants; shares and comments do not. Research
+API infos are no reason to skip a video. The watch window (2026-07-01 to
+2026-09-20, `WATCH_WINDOW_START`/`END` in
+[`scraper/config.py`](../ddcs/metadata/scraper/config.py)) no longer limits
+the queue; it still defines priority 3 of the
+[prioritised video API](4_metadata.md#prioritised-video-api).
 
 **What is recorded per target.**
 
 | Field              | Meaning                                                                                                                                         |
 |--------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| `occurrence_count` | Number of **donations** that show the video as watched, liked or bookmarked within the window. A donor who watched and liked it counts once.     |
-| `last_watched_at`  | The most recent view, like or bookmark of the video within the window, across all donations. (Named after views for historical reasons.)        |
+| `occurrence_count` | Number of **donations** that show the video as watched, liked or bookmarked. A donor who watched and liked it counts once.                       |
+| `last_watched_at`  | The most recent view, like or bookmark of the video, across all donations. (Named after views for historical reasons.)                          |
 
-**How targets get there.** Three paths, all through
-`ddcs.metadata.scraper.service.enqueue_donated_videos`:
+**How targets get there.** Three paths through
+`ddcs.metadata.scraper.service.enqueue_donated_videos`, and one command that
+queues every remaining video:
 
 - **The retrospective command** goes through all stored donations:
 
@@ -79,7 +84,7 @@ already have Research API infos are never queued.
 
   It takes the participants that have a successfully extracted donation of
   watched, liked or bookmarked videos one at a time and decrypts only those
-  donations. For every video the donor interacted with in the window it
+  donations. For every video the donor interacted with it
   raises the video's count by one (or creates the target) and keeps the later
   interaction. In the same pass it rebuilds the donation infos (see
   [4_metadata.md → Donation Information Models](4_metadata.md#donation-information-models-ddcsmetadatadonationsmodels)),
@@ -128,7 +133,6 @@ already have Research API infos are never queued.
     Targets with ranking reset: 0
     Targets created: 680
     Counts raised on existing targets: 1460
-    Skipped, Research API has the video (per donation): 0
   ```
 
   "Summed over donations" counts a video once per donor, so each figure is an
@@ -141,7 +145,7 @@ already have Research API infos are never queued.
 
 - **New donations.** `register_donation_metadata` applies the same rule to
   every incoming donation: each video it shows as watched, liked or
-  bookmarked in the window gets its count raised by one (or a new target),
+  bookmarked gets its count raised by one (or a new target),
   and the later interaction is kept.
 
 **The counts are not exact, by design.** They only rank the queue. A donation
@@ -174,6 +178,31 @@ Running the command again brings the counts back in line.
   video in the prioritised video API (priority 3 or 4, see
   [4_metadata.md](4_metadata.md#priorities)); the scrape queue order is not
   affected.
+
+- **Everything else.** Every video in the database that has neither a target
+  nor scraped infos is queued with
+
+  ```
+  python manage.py enqueue_all_videos [--chunk-size 5000] [--dry-run]
+  ```
+
+  This covers donated videos queued under the earlier, narrower rule (only
+  interactions in the watch window, no Research API infos) and videos only
+  the Research API delivered. Donated videos are ranked from their
+  [donation infos](4_metadata.md#donation-information-models-ddcsmetadatadonationsmodels)
+  without decrypting anything: the most recent interaction, and the highest
+  of the per-kind donor counts (never more than the number of donations).
+  Videos without donation infos get no rank and are scraped last. Targets
+  marked `covered_by_api` are set back to `pending`. Existing targets are
+  otherwise untouched, so nothing scraped or given up on is queued again.
+
+  The videos are read in chunks of primary keys, each written on its own,
+  so the command needs little memory and no long-running statement. It can
+  be repeated without effect; an interrupted run is simply started again.
+  Run it with `--dry-run` first to see how many targets it would create.
+  It does not run on its own: videos the Research API delivers later are
+  only queued by running it again. A later `record_donated_videos` run
+  replaces the estimated counts with exact ones.
 
 Videos that have no `TikTokVideo` row yet get one (`added_by = DONATION`, or
 the `--origin` of an import). Videos already in the database keep their
@@ -222,8 +251,6 @@ minute 15, and while there is work it runs continuously:
 - A Redis lock ensures only one run is active; a run that finds the lock held
   skips.
 - A run started by hand with `max_videos` is a one-off and queues nothing.
-- Targets whose video received Research API infos in the meantime are marked
-  `covered_by_api` and skipped.
 
 ### 4. Pacing
 
@@ -258,7 +285,7 @@ the pacing change on a small sample; it is not a production throughput figure.
 | `pending`             | Waiting. Also what a target stays when TikTok blocked the request.                  | yes                                                                                                                                            |
 | `success`             | Infos and statistics stored, `TikTokVideo.scraped_at` set.                          | no                                                                                                                                             |
 | `unavailable`         | TikTok reports the video as gone or private (`tiktok_status_code`).                 | once the queue is done, `TIKTOK_SCRAPER_UNAVAILABLE_MAX_CHECKS` checks in total ([order](#2-order-widely-seen-recent-videos-then-most-recent)) |
-| `covered_by_api`      | The Research API delivered the video before it was scraped.                         | no                                                                                                                                             |
+| `covered_by_api`      | No longer set. Until 2026-12, the Research API having the video was a reason to skip it. | no; `enqueue_all_videos` sets these back to `pending`                                                                                     |
 | `failed`              | Anything else: network error, unexpected page structure, data that can't be stored. | after 6 hours, at most `TIKTOK_SCRAPER_MAX_ATTEMPTS` times                                                                                     |
 
 ### 6. When TikTok blocks
@@ -704,7 +731,6 @@ shown on the metadata dashboard ("Scraper queue" card) for about a day:
 | `unavailable`       | Videos TikTok reports as gone or private                                                     |
 | `failed`            | Videos that failed for another reason                                                        |
 | `blocked`           | Requests TikTok refused                                                                      |
-| `covered_by_api`    | Targets skipped because the Research API has the video now                                   |
 | `captions_fetched`  | Captions stored                                                                              |
 | `captions_failed`   | Captions that exist but could not be downloaded                                              |
 | `aborted`           | `True` if the run stopped because TikTok appears to be blocking                              |

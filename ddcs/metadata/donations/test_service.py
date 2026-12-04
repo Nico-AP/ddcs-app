@@ -169,15 +169,18 @@ class ScanDonatedVideosTests(TestCase):
 
 
 class QueueEntriesTests(TestCase):
-    def test_videos_with_an_interaction_in_the_window(self):
+    def test_every_video_with_its_latest_interaction(self):
         videos = {
             1: _seen("w", LATE, LATE),
             2: _seen("l", OUTSIDE, EARLY),  # liked in the window, seen after it
             3: _seen("b", OUTSIDE, None),
-            4: _seen("w"),
+            4: _seen("w"),  # no usable date
         }
 
-        self.assertEqual(queue_entries(videos), {1: (1, LATE), 2: (1, EARLY)})
+        self.assertEqual(
+            queue_entries(videos),
+            {1: (1, LATE), 2: (1, OUTSIDE), 3: (1, OUTSIDE), 4: (1, None)},
+        )
         self.assertEqual(queue_entries({}), {})
 
 
@@ -209,7 +212,7 @@ class RegisterDonationMetadataScrapeQueueTests(TestCase):
         self.assertFalse(ScrapeTarget.objects.exists())
 
     @override_settings(TIKTOK_SCRAPER_ENABLED=True)
-    def test_queues_videos_with_an_interaction_in_the_window(self):
+    def test_queues_watched_liked_and_bookmarked_videos(self):
         register_donation_metadata(self.data)
 
         self.assertEqual(
@@ -218,17 +221,18 @@ class RegisterDonationMetadataScrapeQueueTests(TestCase):
                 # Watched twice by this donor: still one donation.
                 1: (1, LATE),
                 2: (1, EARLY),
-                # Watched after the window, but liked within it.
-                3: (1, LATE),
+                # Liked within the window, watched after it: the later counts.
+                3: (1, OUTSIDE),
                 4: (1, EARLY),
                 5: (1, LATE),
-                # Not video 6 (bookmarked outside the window), not video 7
-                # (only shared).
+                # Bookmarked after the window.
+                6: (1, OUTSIDE),
+                # Not video 7: it was only shared.
             },
         )
 
     @override_settings(TIKTOK_SCRAPER_ENABLED=True)
-    def test_skips_videos_the_research_api_covers(self):
+    def test_queues_videos_the_research_api_covers(self):
         covered = TikTokVideo.objects.create(
             id_tiktok=2, added_by=DataOrigins.RESEARCH_API
         )
@@ -236,7 +240,7 @@ class RegisterDonationMetadataScrapeQueueTests(TestCase):
 
         register_donation_metadata(self.data)
 
-        self.assertEqual(set(_ranking()), {1, 3, 4, 5})
+        self.assertEqual(set(_ranking()), {1, 2, 3, 4, 5, 6})
 
     @override_settings(TIKTOK_SCRAPER_ENABLED=True)
     def test_another_donation_raises_the_count(self):
@@ -420,7 +424,7 @@ class RegisterDonationMetadataDonationInfosTests(TestCase):
         )
 
     @override_settings(TIKTOK_SCRAPER_ENABLED=True)
-    def test_records_videos_the_research_api_covers(self):
+    def test_records_and_queues_videos_the_research_api_covers(self):
         covered = TikTokVideo.objects.create(
             id_tiktok=1, added_by=DataOrigins.RESEARCH_API
         )
@@ -429,7 +433,7 @@ class RegisterDonationMetadataDonationInfosTests(TestCase):
         register_donation_metadata(self.data)
 
         self.assertIn(1, _counts())
-        self.assertFalse(ScrapeTarget.objects.filter(video=covered).exists())
+        self.assertTrue(ScrapeTarget.objects.filter(video=covered).exists())
 
     def test_donation_without_videos(self):
         register_donation_metadata(
@@ -493,13 +497,13 @@ class RecordDonatedVideosCommandTests(TestCase):
         self.assertIn("Videos with an interaction in the window: 3", out)
         self.assertIn("Rows created: 3", out)
 
-    def test_queues_videos_with_an_interaction_in_the_window(self):
+    def test_queues_every_donated_video(self):
         out = self._call()
 
         # Video 1: two donors, last interaction Anna's like. Video 2 was only
-        # watched outside the window.
-        self.assertEqual(_ranking(), {1: (2, LATE), 3: (1, EARLY)})
-        self.assertIn("Targets created: 2", out)
+        # watched outside the window, and is queued all the same.
+        self.assertEqual(_ranking(), {1: (2, LATE), 2: (1, OUTSIDE), 3: (1, EARLY)})
+        self.assertIn("Targets created: 3", out)
         self.assertIn("Counts raised on existing targets: 1", out)
 
     def test_rerun_counts_the_queue_from_scratch(self):
@@ -510,8 +514,8 @@ class RecordDonatedVideosCommandTests(TestCase):
 
         out = self._call()
 
-        self.assertEqual(_ranking(), {1: (2, LATE), 3: (1, EARLY)})
-        self.assertIn("Targets with ranking reset: 2", out)
+        self.assertEqual(_ranking(), {1: (2, LATE), 2: (1, OUTSIDE), 3: (1, EARLY)})
+        self.assertIn("Targets with ranking reset: 3", out)
         self.assertIn("Targets created: 0", out)
 
     def test_rerun_does_not_requeue_scraped_videos(self):
@@ -534,20 +538,17 @@ class RecordDonatedVideosCommandTests(TestCase):
 
         self._call()
 
-        self.assertEqual(_ranking(), {1: (1, LATE), 3: (0, None)})
+        self.assertEqual(_ranking(), {1: (1, LATE), 2: (1, OUTSIDE), 3: (0, None)})
 
-    def test_videos_covered_by_the_research_api_are_reported_not_queued(self):
+    def test_videos_covered_by_the_research_api_are_queued(self):
         covered = TikTokVideo.objects.create(
             id_tiktok=1, added_by=DataOrigins.RESEARCH_API
         )
         APIVideoInfos.objects.create(video=covered)
 
-        out = self._call()
+        self._call()
 
-        # Both Anna and Ben interacted with video 1: skipped once per donation.
-        self.assertIn("Skipped, Research API has the video (per donation): 2", out)
-        self.assertEqual(set(_ranking()), {3})
-        # It is still recorded as donated.
+        self.assertEqual(_ranking()[1], (2, LATE))
         self.assertEqual(_counts()[1], (1, 2, 0))
 
     def test_each_donation_is_stored_before_the_next_is_read(self):
@@ -567,7 +568,8 @@ class RecordDonatedVideosCommandTests(TestCase):
             )
             call_command("record_donated_videos", stdout=StringIO())
 
-        self.assertEqual(queued_before_ben, [1])
+        # Anna's videos; video 3 is only Ben's.
+        self.assertEqual(sorted(queued_before_ben), [1, 2])
 
     def test_rerun_counts_from_scratch_without_marking_videos_as_changed(self):
         self._call()
@@ -632,7 +634,7 @@ class RecordDonatedVideosCommandTests(TestCase):
         out = self._call()
 
         self.assertEqual(_counts(), {1: (1, 2, 0), 2: (1, 0, 0), 3: (0, 0, 1)})
-        self.assertEqual(_ranking(), {1: (2, LATE), 3: (1, EARLY)})
+        self.assertEqual(_ranking(), {1: (2, LATE), 2: (1, OUTSIDE), 3: (1, EARLY)})
         self.assertFalse(TikTokVideo.objects.filter(id_tiktok=99).exists())
         self.assertIn("Donations read: 2", out)
         self.assertIn("Test participants left out: 1", out)
