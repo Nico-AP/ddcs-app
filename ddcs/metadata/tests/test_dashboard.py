@@ -396,7 +396,53 @@ class GetPriorityCountsTests(TestCase):
             get_priority_counts()
 
         self.assertEqual(len(filled), len(empty))
-        self.assertEqual(len(filled), 6)
+        self.assertEqual(len(filled), 8)
+
+    def test_scrape_queue_and_api_infos_per_priority(self):
+        # Priority 4: one scraped, one never queued.
+        ScrapeTarget.objects.create(
+            video=self._video("window", "as"), status=ScrapeTarget.Status.SUCCESS
+        )
+        self._video("outside", "a")
+        # Priority 3: one of each status.
+        for status in (
+            ScrapeTarget.Status.SUCCESS,
+            ScrapeTarget.Status.UNAVAILABLE,
+            ScrapeTarget.Status.FAILED,
+            ScrapeTarget.Status.PENDING,
+            ScrapeTarget.Status.COVERED_BY_API,
+        ):
+            ScrapeTarget.objects.create(video=self._video("window"), status=status)
+        self._video("window")
+        # Priority 2: pending.
+        ScrapeTarget.objects.create(video=self._video("", "a"))
+        # Manual priority 5: one with, one without Research API infos.
+        ScrapeTarget.objects.create(
+            video=self._video("", "a", manual_priority=5),
+            status=ScrapeTarget.Status.UNAVAILABLE,
+        )
+        self._video("window", manual_priority=5)
+
+        counts = self._by_priority()
+
+        def queue(priority: int) -> tuple[int, ...]:
+            row = counts[priority]
+            return (
+                row["total"],
+                row["scrape_success"],
+                row["scrape_unavailable"],
+                row["scrape_failed"],
+                row["scrape_pending"],
+                row["not_queued"],
+                row["with_api_infos"],
+            )
+
+        self.assertEqual(queue(5), (2, 0, 1, 0, 0, 1, 1))
+        self.assertEqual(queue(4), (2, 1, 0, 0, 0, 1, 2))
+        # ``covered_by_api`` counts as not queued.
+        self.assertEqual(queue(3), (6, 1, 1, 1, 1, 2, 0))
+        self.assertEqual(queue(2), (1, 0, 0, 0, 1, 0, 1))
+        self.assertEqual(queue(1), (0, 0, 0, 0, 0, 0, 0))
 
 
 class PriorityCountsPlotTests(TestCase):
@@ -408,25 +454,42 @@ class PriorityCountsPlotTests(TestCase):
         "metadata_only": 2,
         "waiting": 3,
         "classified_without_metadata": 0,
+        "with_api_infos": 0,
+        "scrape_success": 2,
+        "scrape_unavailable": 1,
+        "scrape_failed": 0,
+        "scrape_pending": 1,
+        "not_queued": 2,
     }
 
     def test_no_data(self):
         self.assertEqual(get_priority_counts_plot([]), {"html": None})
 
-    def test_draws_the_three_states(self):
+    def test_draws_scrape_queue_stack_and_api_infos_bar(self):
         html = get_priority_counts_plot([self._ROW])["html"]
 
-        self.assertIn("Metadata and classification", html)
-        self.assertIn("Metadata, no classification", html)
-        self.assertIn("Waiting for metadata and classification", html)
-        self.assertNotIn("Classification without metadata", html)
+        for name in (
+            "Scraped",
+            "Unavailable",
+            "Failed",
+            "Pending",
+            "Not queued",
+            "With Research API infos",
+        ):
+            self.assertIn(f'"name":"{name}"', html)
+        self.assertIn('"offsetgroup":"scraping"', html)
+        self.assertIn('"offsetgroup":"api"', html)
+        self.assertIn('"height":960', html)
 
-    def test_draws_classification_without_metadata_only_if_there_is_any(self):
-        row = {**self._ROW, "classified_without_metadata": 1}
+    def test_snapshot_without_scrape_counts_draws_zeros(self):
+        old_row = {
+            key: value
+            for key, value in self._ROW.items()
+            if not key.startswith("scrape_")
+            and key not in ("not_queued", "with_api_infos")
+        }
 
-        html = get_priority_counts_plot([row])["html"]
-
-        self.assertIn("Classification without metadata", html)
+        self.assertIsNotNone(get_priority_counts_plot([old_row])["html"])
 
 
 class GetSyncCoverageTests(TestCase):
@@ -840,7 +903,6 @@ class GetScraperQueueTests(TestCase):
                 "unavailable": 3,
                 "failed": 2,
                 "blocked": 1,
-                "covered_by_api": 0,
                 "captions_fetched": 25,
                 "captions_failed": 4,
                 "aborted": False,
@@ -952,7 +1014,6 @@ class ScraperCooldownDashboardTests(TestCase):
             "unavailable": 0,
             "failed": 0,
             "blocked": 0,
-            "covered_by_api": 0,
             "captions_fetched": 0,
             "captions_failed": 0,
             "aborted": True,
