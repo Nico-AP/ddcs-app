@@ -127,9 +127,7 @@ def register_donation_metadata(data: TikTokUserData) -> None:
 
     Handles watch history, followed accounts, liked and bookmarked videos.
     The watched, liked and bookmarked videos are recorded as donated. If the
-    scraper is enabled, those with such an interaction within the watch
-    window are queued for scraping (those the Research API already covers
-    are skipped).
+    scraper is enabled, they are also queued for scraping.
     """
     # Watch history
     if data.watch_history:
@@ -167,17 +165,15 @@ def register_donation_metadata(data: TikTokUserData) -> None:
 
 def queue_entries(
     videos: Mapping[int, VideoInteractions],
-) -> dict[int, tuple[int, datetime]]:
+) -> dict[int, tuple[int, datetime | None]]:
     """What one donation adds to the scrape queue.
 
-    Every video the donation shows as watched, liked or bookmarked within
-    the watch window, as ``enqueue_donated_videos`` takes it: TikTok ID ->
-    (one more donation, most recent interaction in the window).
+    Every video the donation shows as watched, liked or bookmarked, at any
+    time, as ``enqueue_donated_videos`` takes it: TikTok ID -> (one more
+    donation, most recent interaction or ``None`` if it has no usable date).
     """
     return {
-        video_id: (1, video.last_interaction_in_window_at)
-        for video_id, video in videos.items()
-        if video.last_interaction_in_window_at is not None
+        video_id: (1, video.last_interaction_at) for video_id, video in videos.items()
     }
 
 

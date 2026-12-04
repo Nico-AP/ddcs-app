@@ -92,9 +92,10 @@
     <div class="dashboard-card p-3">
       <h2 class="h5">Videos by priority</h2>
       <p class="dashboard-caveat">
-        All videos by their priority in the prioritised video API (4 = highest), split by how far along they are.
-        "Donated" means watched, liked or bookmarked by a donor; "Datapod" means imported from Datapods, which ranks like donated in the study period and is shown as a bar of its own. "Metadata" is Research API details or scraped details.
-        Priorities 4 and 2 have Research API details by definition, so none of their videos are waiting for metadata.
+        All videos by their priority in the prioritised video API (4 = highest).
+        "Donated" means watched, liked or bookmarked by a donor; "Datapod" means imported from Datapods, which ranks like donated in the study period and is shown as a category of its own.
+        Per category, the left bar shows where its videos stand in the scrape queue (its height is the total; "Not queued" includes targets skipped earlier for having Research API details), the right bar how many have Research API details.
+        Priorities 4 and 2 have Research API details by definition, priorities 3 and 1 none, so the right bar is either as high as the left one or empty, except for manual priorities.
       </p>
       {% if priority_counts_plot.html %}
         {{ priority_counts_plot.html|safe }}
@@ -123,6 +124,34 @@
               <td class="text-end">{{ row.metadata_only }}</td>
               <td class="text-end">{{ row.waiting }}</td>
               {% if has_classified_without_metadata %}<td class="text-end">{{ row.classified_without_metadata }}</td>{% endif %}
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <table class="table table-sm mt-3">
+        <thead>
+          <tr>
+            <th>Priority</th>
+            <th class="text-end">Total</th>
+            <th class="text-end">Scraped</th>
+            <th class="text-end">Unavailable</th>
+            <th class="text-end">Failed</th>
+            <th class="text-end">Pending</th>
+            <th class="text-end">Not queued</th>
+            <th class="text-end">With Research API details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in priority_counts %}
+            <tr>
+              <td>{{ row.priority }}: {{ row.label }}</td>
+              <td class="text-end">{{ row.total }}</td>
+              <td class="text-end">{{ row.scrape_success }}</td>
+              <td class="text-end">{{ row.scrape_unavailable }}</td>
+              <td class="text-end">{{ row.scrape_failed }}</td>
+              <td class="text-end">{{ row.scrape_pending }}</td>
+              <td class="text-end">{{ row.not_queued }}</td>
+              <td class="text-end">{{ row.with_api_infos }}</td>
             </tr>
           {% endfor %}
         </tbody>

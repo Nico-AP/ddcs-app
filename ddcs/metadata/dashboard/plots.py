@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     )
 
 _ORIGIN_BAR_HEIGHT = 320
+_PRIORITY_BAR_HEIGHT = 3 * _ORIGIN_BAR_HEIGHT
 _COVERAGE_BAR_HEIGHT = 320
 _WITH_INFO_COLOR = "#2f7d5f"
 _WITHOUT_INFO_COLOR = "#c8543c"
@@ -38,9 +39,12 @@ _TOTAL_COLOR = "#9f9f9f"
 _CLASSIFIED_COLOR = "#6366f1"
 _VIDEOS_COLOR = "#1f5fa8"
 _NO_VIDEOS_COLOR = "#d62728"
-_METADATA_ONLY_COLOR = "#c9a227"
-_WAITING_COLOR = "#9f9f9f"
-_UNEXPECTED_COLOR = "#d62728"
+_SCRAPE_SUCCESS_COLOR = "#2f7d5f"
+_SCRAPE_UNAVAILABLE_COLOR = "#c8543c"
+_SCRAPE_FAILED_COLOR = "#7b3f99"
+_SCRAPE_PENDING_COLOR = "#c9a227"
+_NOT_QUEUED_COLOR = "#9f9f9f"
+_API_INFOS_COLOR = "#1f5fa8"
 
 _SHARED_LAYOUT: dict[str, Any] = {
     "dragmode": False,
@@ -87,41 +91,49 @@ def get_origin_counts_plot(origin_counts: list[OriginCount]) -> dict[str, Any]:
 
 
 def get_priority_counts_plot(priority_counts: list[PriorityCount]) -> dict[str, Any]:
-    """Stacked bar chart: one bar per priority, split by processing state."""
+    """Two bars per priority: where its videos stand in the scrape queue
+    (stacked, adding up to the total) and how many have Research API infos."""
     if not priority_counts:
         return {"html": None}
 
     segments = [
-        ("classified", "Metadata and classification", _CLASSIFIED_COLOR),
-        ("metadata_only", "Metadata, no classification", _METADATA_ONLY_COLOR),
-        ("waiting", "Waiting for metadata and classification", _WAITING_COLOR),
+        ("scrape_success", "Scraped", _SCRAPE_SUCCESS_COLOR),
+        ("scrape_unavailable", "Unavailable", _SCRAPE_UNAVAILABLE_COLOR),
+        ("scrape_failed", "Failed", _SCRAPE_FAILED_COLOR),
+        ("scrape_pending", "Pending", _SCRAPE_PENDING_COLOR),
+        ("not_queued", "Not queued", _NOT_QUEUED_COLOR),
     ]
-    # Not expected to occur; only drawn if it does.
-    if any(row["classified_without_metadata"] for row in priority_counts):
-        segments.append(
-            (
-                "classified_without_metadata",
-                "Classification without metadata",
-                _UNEXPECTED_COLOR,
-            )
-        )
-
     priorities = [f"{row['priority']}: {row['label']}" for row in priority_counts]
-    fig = go.Figure(
-        data=[
-            go.Bar(
-                name=name,
-                x=priorities,
-                y=[row[key] for row in priority_counts],
-                marker={"color": color, "cornerradius": PLOT_CORNER_RADIUS},
-            )
-            for key, name, color in segments
-        ]
+    # A snapshot cached before these counts existed lacks the keys.
+    scraping = [
+        go.Bar(
+            name=name,
+            x=priorities,
+            y=[row.get(key, 0) for row in priority_counts],
+            offsetgroup="scraping",
+            legendgroup="scraping",
+            legendgrouptitle={"text": "Scrape queue"}
+            if key == segments[0][0]
+            else None,
+            marker={"color": color, "cornerradius": PLOT_CORNER_RADIUS},
+        )
+        for key, name, color in segments
+    ]
+    api_infos = go.Bar(
+        name="With Research API infos",
+        x=priorities,
+        y=[row.get("with_api_infos", 0) for row in priority_counts],
+        offsetgroup="api",
+        legendgroup="api",
+        legendgrouptitle={"text": "Research API"},
+        marker={"color": _API_INFOS_COLOR, "cornerradius": PLOT_CORNER_RADIUS},
     )
+    fig = go.Figure(data=[*scraping, api_infos])
     fig.update_layout(
         **_SHARED_LAYOUT,
-        barmode="stack",
-        height=_ORIGIN_BAR_HEIGHT,
+        # Stacked within an offset group, the groups side by side.
+        barmode="relative",
+        height=_PRIORITY_BAR_HEIGHT,
         yaxis={"title": "Videos", "automargin": True},
         xaxis={"type": "category"},
     )
