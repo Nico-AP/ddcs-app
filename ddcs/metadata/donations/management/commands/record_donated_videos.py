@@ -3,10 +3,10 @@
 Goes through the donations one at a time. Every video a donor watched,
 liked or bookmarked has the matching counts of its ``DonationVideoInfos``
 raised by one (or gets a row) and keeps the most recent interaction, at any
-time and within the watch window. If the interaction lies within the watch
-window, the video's scrape target also has its donor count raised by one
-(or is created) and keeps the most recent interaction; the scraper works
-off the videos many donors interacted with recently first.
+time and within the watch window. The video's scrape target also has its
+donor count raised by one (or is created) and keeps the most recent
+interaction, at any time; the scraper works off the videos many donors
+interacted with recently first.
 
 Nothing is collected in memory: each donation is written to the database
 before the next one is read, so the size of the run does not matter.
@@ -57,7 +57,7 @@ class Command(BaseCommand):
     help = (
         "Record the videos donors watched, liked or bookmarked (number of "
         "donors per kind of interaction, most recent interaction) and queue "
-        "those with an interaction in the watch window for scraping."
+        "them for scraping."
     )
 
     def add_arguments(self, parser: CommandParser) -> None:
@@ -76,7 +76,7 @@ class Command(BaseCommand):
         donations_read = donations_unreadable = participants_excluded = 0
         watched = liked = bookmarked = in_window = 0
         created = updated = 0
-        targets_created = targets_updated = covered_by_api = 0
+        targets_created = targets_updated = 0
 
         for participant in participants_with_video_donations().iterator():
             if participant.external_id in EXCLUDED_PARTICIPANT_IDS:
@@ -107,7 +107,6 @@ class Command(BaseCommand):
                 queued = enqueue_donated_videos(queue_entries(videos))
                 targets_created += queued.created
                 targets_updated += queued.updated
-                covered_by_api += queued.covered_by_api
 
             if donations_read % _PROGRESS_EVERY == 0:
                 self.stdout.write(f"  {donations_read} donations read ...")
@@ -145,9 +144,7 @@ class Command(BaseCommand):
             "Scrape queue:\n"
             f"  Targets with ranking reset: {targets_reset}\n"
             f"  Targets created: {targets_created}\n"
-            f"  Counts raised on existing targets: {targets_updated}\n"
-            "  Skipped, Research API has the video (per donation): "
-            f"{covered_by_api}"
+            f"  Counts raised on existing targets: {targets_updated}"
         )
         self.stdout.write(
             self.style.SUCCESS("Donation infos and scrape queue updated.")

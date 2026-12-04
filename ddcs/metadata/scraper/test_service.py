@@ -167,9 +167,7 @@ class EnqueueWatchedVideosTests(TestCase):
 
         result = enqueue_donated_videos({1: (3, self.late), 999: (1, self.early)})
 
-        self.assertEqual(
-            (result.created, result.updated, result.covered_by_api), (2, 0, 0)
-        )
+        self.assertEqual((result.created, result.updated), (2, 0))
         self.assertEqual(_ranking(1), (3, self.late))
         self.assertEqual(_ranking(999), (1, self.early))
         created_video = TikTokVideo.objects.get(id_tiktok=999)
@@ -178,14 +176,14 @@ class EnqueueWatchedVideosTests(TestCase):
             ScrapeTarget.objects.get(video=created_video).status, Status.PENDING
         )
 
-    def test_skips_videos_the_research_api_covers(self):
+    def test_queues_videos_the_research_api_covers(self):
         APIVideoInfos.objects.create(video=_video(1))
         _video(2)
 
         result = enqueue_donated_videos({1: (5, self.late), 2: (1, self.late)})
 
-        self.assertEqual((result.created, result.covered_by_api), (1, 1))
-        self.assertEqual(ScrapeTarget.objects.get().video.id_tiktok, 2)
+        self.assertEqual(result.created, 2)
+        self.assertEqual(_ranking(1), (5, self.late))
 
     def test_adding_sums_counts_and_keeps_the_later_view(self):
         enqueue_donated_videos({1: (2, self.late), 2: (1, self.early)})
@@ -806,19 +804,19 @@ class ScraperServiceQueueTests(TestCase):
         self.assertFalse(stats["aborted"])
         self.assertEqual((stats["blocked"], stats["scraped"]), (4, 1))
 
-    def test_targets_covered_by_api_in_the_meantime_are_skipped(self):
+    def test_targets_with_research_api_infos_are_scraped(self):
         covered, missing = _video(1), _video(2)
         enqueue_videos([1, 2])
         APIVideoInfos.objects.create(video=covered)
-        service, scraper = _service(_success())
+        service, scraper = _service(_success(), _success())
 
         stats = service.scrape_batch(limit=10)
 
-        scraper.scrape_video_list.assert_called_once_with(["2"])
-        self.assertEqual(stats["covered_by_api"], 1)
         self.assertEqual(
-            ScrapeTarget.objects.get(video=covered).status, Status.COVERED_BY_API
+            sorted(scraper.scrape_video_list.call_args.args[0]), ["1", "2"]
         )
+        self.assertNotIn("covered_by_api", stats)
+        self.assertEqual(ScrapeTarget.objects.get(video=covered).status, Status.SUCCESS)
         self.assertEqual(ScrapeTarget.objects.get(video=missing).status, Status.SUCCESS)
 
     def test_queue_order_is_priority_group_by_count_then_most_recent_view(self):

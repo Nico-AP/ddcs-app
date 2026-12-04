@@ -123,7 +123,6 @@ class Command(BaseCommand):
                 "not_in_db",
                 "targets_created",
                 "already_queued",
-                "covered_by_api",
             ),
             0,
         )
@@ -171,7 +170,6 @@ class Command(BaseCommand):
         stats["unchanged"] += len(ids) - changed
         stats["targets_created"] += result.created
         stats["already_queued"] += result.updated + result.unchanged
-        stats["covered_by_api"] += result.covered_by_api
 
     @staticmethod
     def _remove(ids: set[int], stats: dict[str, int]) -> None:
@@ -210,9 +208,6 @@ class Command(BaseCommand):
             self.stdout.write(f"Already had it: {stats['unchanged']}")
             self.stdout.write(f"Scrape targets created: {stats['targets_created']}")
             self.stdout.write(f"Already queued: {stats['already_queued']}")
-            self.stdout.write(
-                f"Skipped, Research API has the video: {stats['covered_by_api']}"
-            )
         self.stdout.write(self.style.SUCCESS("Done."))
 
 

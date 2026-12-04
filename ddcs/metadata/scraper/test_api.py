@@ -166,15 +166,15 @@ class ClaimTests(ExternalScraperAPITestCase):
             attempts=1,
             last_attempted_at=timezone.now(),
         )
-        covered = _video(4)
+        # Skipped for having Research API infos before they were scraped
+        # too; ``enqueue_all_videos`` puts these back in the queue.
+        _target(_video(4), status=Status.COVERED_BY_API)
+        # Has Research API infos: handed out like any other.
+        covered = _video(5)
         APIVideoInfos.objects.create(video=covered)
         _target(covered)
-        _target(_video(5))
 
         self.assertEqual(self._claim(), [5])
-        self.assertEqual(
-            ScrapeTarget.objects.get(video=covered).status, Status.COVERED_BY_API
-        )
 
     def test_internal_scraper_skips_externally_claimed_targets(self):
         _target(_video(1), last_watched_at=_WATCHED_AT)

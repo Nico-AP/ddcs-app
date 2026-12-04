@@ -18,17 +18,16 @@ from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q, TextChoices
+from django.db.models import Q, TextChoices
 from django.utils import timezone
 
+from ddcs.metadata.donations.models import DonationVideoInfos
 from ddcs.metadata.models import (
     DataOrigins,
     TikTokHashtag,
     TikTokMusic,
     TikTokUser,
-    TikTokVideo,
 )
-from ddcs.metadata.research_api.models import APIVideoInfos
 from ddcs.metadata.scraper.config import (
     PRIORITY_MIN_OCCURRENCES,
     PRIORITY_WATCHED_SINCE,
@@ -49,7 +48,7 @@ from ddcs.metadata.scraper.utils import int_or_none
 from ddcs.metadata.utils import infer_publication_date_from_id, video_pks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from django.contrib.auth.models import AbstractBaseUser
     from django.db.models import QuerySet
@@ -64,21 +63,10 @@ _RESET_CHUNK_SIZE = 500
 _RAW_EXCLUDED_KEYS = frozenset({"bitrateInfo", "PlayAddrStruct"})
 
 
-def _without_api_infos(video_pks: Iterable[int]) -> dict[int, int]:
-    """Of the given videos, those lacking Research API infos: pk -> TikTok ID."""
-    return dict(
-        TikTokVideo.objects.filter(pk__in=video_pks)
-        .exclude(Exists(APIVideoInfos.objects.filter(video=OuterRef("pk"))))
-        .values_list("pk", "id_tiktok")
-    )
-
-
 class EnqueueResult(NamedTuple):
     created: int
     # Existing targets whose count was raised (or date moved).
     updated: int
-    # Not queued because the Research API already delivered the video.
-    covered_by_api: int
     # Existing targets left as they were, because nothing changed (e.g. an
     # import adding 0 without a date). Not written, and not in ``updated``.
     unchanged: int = 0
@@ -90,9 +78,9 @@ def enqueue_donated_videos(
     """Queue donated videos for scraping, or raise their ranking.
 
     ``videos`` maps a TikTok ID to ``(count, last_watched_at)``: how many
-    more donations show the video as watched, liked or bookmarked within
-    the watch window (1 when called for a single donation), and the most
-    recent of those interactions. The queue is worked off by highest count,
+    more donations show the video as watched, liked or bookmarked (1 when
+    called for a single donation), and the most recent of those
+    interactions. The queue is worked off by highest count,
     then most recent interaction. (The field is called ``last_watched_at``
     since the queue was first filled from watch histories only.)
 
@@ -101,25 +89,24 @@ def enqueue_donated_videos(
     later interaction. Calling it twice for the same donation therefore
     counts that donation twice; :func:`reset_queue_ranking` starts over.
 
-    Videos without a ``TikTokVideo`` row get one; videos that already have
-    Research API infos are skipped. A target's status is never touched, so
+    Videos without a ``TikTokVideo`` row get one. Videos that have Research
+    API infos are queued too: scraping adds what the API does not deliver.
+    A target's status is never touched, so
     nothing that was scraped is queued again. Targets whose count and date
     stay the same are not written at all, which keeps repeated imports
     (count 0, no date) cheap.
     """
-    created = updated = covered_by_api = unchanged = 0
+    created = updated = unchanged = 0
 
     for chunk in batched(videos, _ENQUEUE_CHUNK_SIZE):
         pk_by_id = video_pks(chunk)
-        uncovered = _without_api_infos(pk_by_id.values())
-        covered_by_api += len(pk_by_id) - len(uncovered)
         existing = {
             target.video_id: target
-            for target in ScrapeTarget.objects.filter(video_id__in=uncovered)
+            for target in ScrapeTarget.objects.filter(video_id__in=pk_by_id.values())
         }
 
         new, changed = [], []
-        for pk, id_tiktok in uncovered.items():
+        for id_tiktok, pk in pk_by_id.items():
             count, last_watched_at = videos[id_tiktok]
             target = existing.get(pk)
             if target is None:
@@ -149,7 +136,98 @@ def enqueue_donated_videos(
         created += len(new)
         updated += len(changed)
 
-    return EnqueueResult(created, updated, covered_by_api, unchanged)
+    return EnqueueResult(created, updated, unchanged)
+
+
+class UnqueuedResult(NamedTuple):
+    # Targets created (or, in a dry run, that would be).
+    created: int
+    # Of those, the ones ranked from the video's donation infos.
+    ranked: int
+    # Videos left alone because they have a target already.
+    already_queued: int
+    # Videos left alone because they have scraped infos but no target.
+    already_scraped: int
+
+
+def queue_unqueued_videos(
+    video_pks: Sequence[int], *, dry_run: bool = False
+) -> UnqueuedResult:
+    """Give every one of the videos that has no scrape target one.
+
+    Videos that have scraped infos already are left out. Donated videos
+    are ranked from their ``DonationVideoInfos``: the most recent
+    interaction at any time, and the highest of the per-kind donor counts,
+    which never exceeds the number of donations that show the video. All
+    other videos (e.g. those only the Research API delivered) get no rank
+    and are queued after every dated target.
+
+    Existing targets are not touched, so this can be repeated without
+    effect. With ``dry_run`` nothing is written.
+    """
+    queued = set(
+        ScrapeTarget.objects.filter(video_id__in=video_pks).values_list(
+            "video_id", flat=True
+        )
+    )
+    scraped = set(
+        VideoInfosScraped.objects.filter(video_id__in=video_pks)
+        .exclude(video_id__in=queued)
+        .values_list("video_id", flat=True)
+    )
+    missing = [pk for pk in video_pks if pk not in queued and pk not in scraped]
+    ranking = {
+        video_id: (max(watched, liked, bookmarked), last_interaction_at)
+        for video_id, watched, liked, bookmarked, last_interaction_at in (
+            DonationVideoInfos.objects.filter(video_id__in=missing).values_list(
+                "video_id",
+                "watched_count",
+                "liked_count",
+                "bookmarked_count",
+                "last_interaction_at",
+            )
+        )
+    }
+    if not dry_run:
+        ScrapeTarget.objects.bulk_create(
+            [
+                ScrapeTarget(
+                    video_id=pk,
+                    occurrence_count=ranking.get(pk, (0, None))[0],
+                    last_watched_at=ranking.get(pk, (0, None))[1],
+                )
+                for pk in missing
+            ],
+            ignore_conflicts=True,
+        )
+    return UnqueuedResult(
+        created=len(missing),
+        ranked=len(ranking),
+        already_queued=len(queued),
+        already_scraped=len(scraped),
+    )
+
+
+def requeue_covered_by_api(*, dry_run: bool = False) -> int:
+    """Put targets skipped for having Research API infos back in the queue.
+
+    Their status was ``covered_by_api`` (no longer set) and they were never
+    scraped. They become ``pending`` again, keeping their ranking. Works
+    in small steps. Returns the number of targets (to be) requeued.
+    """
+    covered = ScrapeTarget.objects.filter(status=ScrapeTarget.Status.COVERED_BY_API)
+    if dry_run:
+        return covered.count()
+    requeued = 0
+    while True:
+        pks = list(covered.values_list("pk", flat=True)[:_RESET_CHUNK_SIZE])
+        if not pks:
+            return requeued
+        requeued += ScrapeTarget.objects.filter(pk__in=pks).update(
+            status=ScrapeTarget.Status.PENDING,
+            claimed_until=None,
+            updated_at=timezone.now(),
+        )
 
 
 def reset_queue_ranking() -> int:
@@ -177,7 +255,6 @@ class ScrapeBatchStats(TypedDict):
     unavailable: int
     failed: int
     blocked: int
-    covered_by_api: int
     captions_fetched: int
     # Videos that have a caption which could not be downloaded. The videos
     # themselves still count as scraped.
@@ -298,7 +375,7 @@ def _claim_due_targets(  # noqa: PLR0913
     retry_backoff: timedelta = FAILED_RETRY_BACKOFF,
     user: AbstractBaseUser | None = None,
     label: str = "",
-) -> tuple[list[ScrapeTarget], int, datetime]:
+) -> tuple[list[ScrapeTarget], datetime]:
     """Take the next ``limit`` due targets off the queue and lease them.
 
     Queue order: first the videos at least ``PRIORITY_MIN_OCCURRENCES``
@@ -309,9 +386,7 @@ def _claim_due_targets(  # noqa: PLR0913
     any is checked a third time. Targets somebody else holds a running
     lease on are passed over.
 
-    Returns the leased targets, the number of targets that were dropped
-    because the Research API has their video now, and the time the lease
-    runs out.
+    Returns the leased targets and the time the lease runs out.
     """
     now = timezone.now()
     lease_free = Q(claimed_until__isnull=True) | Q(claimed_until__lt=now)
@@ -397,23 +472,8 @@ def _claim_due_targets(  # noqa: PLR0913
             ]
         )
 
-    # The Research API may have delivered some of them since they were
-    # queued; those no longer need scraping.
-    covered_by_api = 0
-    uncovered: list[ScrapeTarget] = []
-    for chunk in batched(targets, _ENQUEUE_CHUNK_SIZE):
-        still_missing = set(_without_api_infos(t.video_id for t in chunk))
-        covered = [t.pk for t in chunk if t.video_id not in still_missing]
-        if covered:
-            ScrapeTarget.objects.filter(pk__in=covered).update(
-                status=ScrapeTarget.Status.COVERED_BY_API,
-                updated_at=now,
-            )
-            covered_by_api += len(covered)
-        uncovered.extend(t for t in chunk if t.video_id in still_missing)
-
     claimed_until = now + lease
-    for chunk in batched(uncovered, _ENQUEUE_CHUNK_SIZE):
+    for chunk in batched(targets, _ENQUEUE_CHUNK_SIZE):
         ScrapeTarget.objects.filter(pk__in=[t.pk for t in chunk]).update(
             claimed_by=user,
             claimed_by_label=label,
@@ -424,7 +484,7 @@ def _claim_due_targets(  # noqa: PLR0913
             target.claimed_by = user
             target.claimed_by_label = label
             target.claimed_until = claimed_until
-    return uncovered, covered_by_api, claimed_until
+    return targets, claimed_until
 
 
 def claim_targets(
@@ -437,7 +497,7 @@ def claim_targets(
     lease runs out. A target no result arrives for returns to the queue
     then.
     """
-    targets, _, claimed_until = _claim_due_targets(
+    targets, claimed_until = _claim_due_targets(
         limit,
         max_attempts=settings.TIKTOK_SCRAPER_MAX_ATTEMPTS,
         unavailable_max_checks=settings.TIKTOK_SCRAPER_UNAVAILABLE_MAX_CHECKS,
@@ -649,7 +709,6 @@ class ScraperService:
             "unavailable": 0,
             "failed": 0,
             "blocked": 0,
-            "covered_by_api": 0,
             "captions_fetched": 0,
             "captions_failed": 0,
             "aborted": False,
@@ -740,7 +799,7 @@ class ScraperService:
     def _select_targets(
         self, limit: int, stats: ScrapeBatchStats
     ) -> list[ScrapeTarget]:
-        targets, covered_by_api, _ = _claim_due_targets(
+        targets, _ = _claim_due_targets(
             limit,
             max_attempts=self.max_attempts,
             unavailable_max_checks=self.unavailable_max_checks,
@@ -748,7 +807,6 @@ class ScraperService:
             lease=INTERNAL_LEASE,
             label=INTERNAL_SCRAPER_LABEL,
         )
-        stats["covered_by_api"] += covered_by_api
         return targets
 
     @staticmethod

@@ -76,10 +76,11 @@ Companion models for fields obtained by scraping the public TikTok website:
 - `VideoStatisticsScraped` → `TikTokVideo`
 - `ScrapeTarget` → `TikTokVideo` (one-to-one): the scraping queue
 
-The scraper enriches **videos that have no Research API infos** and that donors
-watched, liked or bookmarked during the study period (2026-07-01 to
-2026-09-20), starting with the videos most donors interacted with. It also collects each video's original-language
-caption. It is off unless `TIKTOK_SCRAPER_ENABLED` is set.
+The scraper enriches every video donors watched, liked or bookmarked,
+whether or not the Research API has it, starting with the videos most donors
+interacted with recently. The `enqueue_all_videos` command extends the queue
+to every other video in the database. It also collects each video's
+original-language caption. It is off unless `TIKTOK_SCRAPER_ENABLED` is set.
 
 Fields that both sources provide have the same name, type and value format as
 on the Research API models, so the two can be read interchangeably:
@@ -124,11 +125,10 @@ video keeps that fact:
 | `last_interaction_in_window_at` | The same within the study period (2026-07-01 to 2026-09-20, UTC); empty if there is none                    |
 
 Unlike `added_by`, a row exists for every such video, whichever source
-registered the video first. Unlike `ScrapeTarget`, it also covers videos the
-Research API delivered, videos that were liked or bookmarked but not watched,
-and interactions outside the study period. The counts here are therefore not
-the same number as `ScrapeTarget.occurrence_count`, which counts donors with
-any interaction within the study period.
+registered the video first. Its counts are per kind of
+interaction, so they are not the same number as
+`ScrapeTarget.occurrence_count`, which counts donations with any
+interaction.
 
 **Where the data comes from.** Three DDM blueprints, each with its backup
 variants (the first one that was extracted is used, in this order):
