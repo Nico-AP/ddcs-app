@@ -433,10 +433,14 @@ class ScrapeTargetAdmin(admin.ModelAdmin):
         "claimed_by_label",
         "claimed_until",
     )
-    list_filter = ("status", "last_error_type", "claimed_by_label")
-    search_fields = ("video__id_tiktok",)
+
+    # The table is large: everything below must stay index-backed.
+    list_filter = ("status",)
+    search_fields = ("video__id_tiktok__exact",)
     list_select_related = ("video", "claimed_by")
-    ordering = ("-occurrence_count", "-last_watched_at")
+    ordering = ("-pk",)
+    sortable_by = ()
+    show_full_result_count = False
 
     def has_add_permission(self, request: HttpRequest) -> bool:
         return False
