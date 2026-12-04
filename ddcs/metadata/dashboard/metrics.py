@@ -120,6 +120,17 @@ class PriorityCount(TypedDict):
     # Has a classification but no metadata. Not expected: classifications
     # are only pulled for videos with metadata.
     classified_without_metadata: int
+    # Videos with Research API infos. By definition all of priorities 4 and
+    # 2 and none of 3 and 1; manual priorities mix both.
+    with_api_infos: int
+    # Where the videos stand in the scrape queue, by ``ScrapeTarget.status``.
+    # Together with ``not_queued`` they add up to ``total``.
+    scrape_success: int
+    scrape_unavailable: int
+    scrape_failed: int
+    scrape_pending: int
+    # No scrape target, or one skipped as ``covered_by_api``.
+    not_queued: int
 
 
 # What the donations say about a video, read off its (joined) donation infos.
@@ -146,6 +157,33 @@ _HAS_CLASSIFICATION = Exists(
 )
 
 
+# Statuses of ``ScrapeTarget`` shown per priority; ``covered_by_api`` counts
+# as not queued, since such a target is not scraped unless requeued.
+_SCRAPE_STATUSES = {
+    "scrape_success": ScrapeTarget.Status.SUCCESS,
+    "scrape_unavailable": ScrapeTarget.Status.UNAVAILABLE,
+    "scrape_failed": ScrapeTarget.Status.FAILED,
+    "scrape_pending": ScrapeTarget.Status.PENDING,
+}
+
+
+def _scrape_status_counts_by_donation_state(
+    *conditions: Exists,
+) -> dict[tuple[int, str], int]:
+    """Number of videos meeting ``conditions`` per donation state and status
+    of their scrape target. Videos without a target are not counted."""
+    rows = (
+        TikTokVideo.objects.filter(*conditions, scrape_target__isnull=False)
+        .annotate(
+            donation_state=_DONATION_STATE, scrape_status=F("scrape_target__status")
+        )
+        .values("donation_state", "scrape_status")
+        .annotate(n=Count("pk"))
+        .order_by()
+    )
+    return {(row["donation_state"], row["scrape_status"]): row["n"] for row in rows}
+
+
 def _video_counts_by_donation_state(*conditions: Exists) -> dict[int, int]:
     """Number of videos meeting ``conditions``, per donation state."""
     rows = (
@@ -168,6 +206,8 @@ def get_priority_counts() -> list[PriorityCount]:
     one), placed by their number and ahead of the derived rows of the same
     priority.
     "Metadata" is Research API infos or scraped infos, as on that API.
+    Each row also says how many of its videos have Research API infos and
+    where they stand in the scrape queue.
 
     Built from a handful of plain aggregates instead of one grouped by
     priority, for the same reason as in ``get_video_counts_by_origin``: the
@@ -187,9 +227,20 @@ def get_priority_counts() -> list[PriorityCount]:
     classified_only = _video_counts_by_donation_state(
         ~HAS_API_INFOS, ~HAS_SCRAPED_INFOS, _HAS_CLASSIFICATION
     )
+    api_scrape = _scrape_status_counts_by_donation_state(HAS_API_INFOS)
+    no_api_scrape = _scrape_status_counts_by_donation_state(~HAS_API_INFOS)
 
     def count(counts: dict[int, int], states: tuple[int, ...]) -> int:
         return sum(counts.get(state, 0) for state in states)
+
+    def scrape_counts(
+        counts: dict[tuple[int, str], int], states: tuple[int, ...], total: int
+    ) -> dict[str, int]:
+        by_status = {
+            key: sum(counts.get((state, status), 0) for state in states)
+            for key, status in _SCRAPE_STATUSES.items()
+        }
+        return {**by_status, "not_queued": total - sum(by_status.values())}
 
     def with_api_infos(priority: int, label: str, *states: int) -> PriorityCount:
         # Research API infos are metadata, so nothing here is waiting.
@@ -202,6 +253,8 @@ def get_priority_counts() -> list[PriorityCount]:
             "metadata_only": total - classified,
             "waiting": 0,
             "classified_without_metadata": 0,
+            "with_api_infos": total,
+            **scrape_counts(api_scrape, states, total),
         }
 
     def without_api_infos(priority: int, label: str, *states: int) -> PriorityCount:
@@ -217,6 +270,8 @@ def get_priority_counts() -> list[PriorityCount]:
             "metadata_only": with_metadata - classified,
             "waiting": total - with_metadata - classified_without_metadata,
             "classified_without_metadata": classified_without_metadata,
+            "with_api_infos": 0,
+            **scrape_counts(no_api_scrape, states, total),
         }
 
     def manual(state: int) -> PriorityCount:
