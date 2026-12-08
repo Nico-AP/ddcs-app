@@ -1,7 +1,7 @@
 from typing import Any
 
 from django.conf import settings
-from django.db import OperationalError, connection
+from django.db import OperationalError
 from django.db.models import OuterRef, Prefetch, QuerySet, Subquery
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import authentication, generics, permissions, status
@@ -10,6 +10,7 @@ from rest_framework.pagination import CursorPagination
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from ddcs.metadata.db import set_local_statement_timeout
 from ddcs.metadata.filters import PrioritisedTikTokVideoFilter, TikTokVideoFilter
 from ddcs.metadata.models import TikTokVideo
 from ddcs.metadata.priority import annotate_priority
@@ -65,17 +66,11 @@ class StatementTimeoutMixin:
     @staticmethod
     def _limit_statement_time() -> None:
         timeout_ms = settings.METADATA_API_STATEMENT_TIMEOUT_MS
-        if not timeout_ms or connection.vendor != "postgresql":
+        if not timeout_ms:
             return
-        # Local (third argument): until the end of the transaction, which is
-        # the request (ATOMIC_REQUESTS). Without one it would have no effect.
-        # set_config() rather than SET, which takes no bound parameters and
-        # so fails when the driver binds them on the server.
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT set_config('statement_timeout', %s, true)",
-                [str(int(timeout_ms))],
-            )
+        # Until the end of the transaction, which is the request
+        # (ATOMIC_REQUESTS).
+        set_local_statement_timeout(timeout_ms)
 
 
 class TikTokVideoList(StatementTimeoutMixin, generics.ListAPIView):
