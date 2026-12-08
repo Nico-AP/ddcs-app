@@ -12,6 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from ddcs.metadata.dashboard.metrics import (
+    SNAPSHOT_MAX_AGE,
     get_classification_coverage,
     get_dashboard_snapshot,
     get_monitored_keyword_count,
@@ -780,6 +781,27 @@ class DashboardSnapshotTests(TestCase):
             },
         )
 
+    @override_settings(
+        METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS=1500,
+        METADATA_DASHBOARD_WORK_MEM="32MB",
+    )
+    def test_refresh_runs_in_a_transaction_with_its_own_limits(self):
+        in_transaction = []
+
+        def record(value: int | str) -> None:
+            in_transaction.append(connection.in_atomic_block)
+
+        metrics = "ddcs.metadata.dashboard.metrics"
+        with (
+            patch(f"{metrics}.set_local_statement_timeout", side_effect=record) as t,
+            patch(f"{metrics}.set_local_work_mem", side_effect=record) as w,
+        ):
+            refresh_dashboard_snapshot()
+
+        t.assert_called_once_with(1500)
+        w.assert_called_once_with("32MB")
+        self.assertEqual(in_transaction, [True, True])
+
     def test_task_refreshes_snapshot_and_clears_pending_flag(self):
         cache.set(_DASHBOARD_REFRESH_PENDING_KEY, True)
 
@@ -848,6 +870,42 @@ class MetadataDashboardSnapshotViewTests(TestCase):
         self.assertContains(response, "2: Research API only")
         self.assertNotContains(response, "Classification without metadata")
 
+    def _age_snapshot(self, age: timedelta) -> dict:
+        snapshot = refresh_dashboard_snapshot()
+        snapshot["computed_at"] -= age
+        cache.set("metadata:dashboard:snapshot", snapshot)
+        return snapshot
+
+    def test_snapshot_within_max_age_is_served_without_queueing(self):
+        self._age_snapshot(SNAPSHOT_MAX_AGE - timedelta(minutes=1))
+
+        with patch(_REQUEST_REFRESH) as request_refresh:
+            response = self.client.get(self.url)
+
+        request_refresh.assert_not_called()
+        self.assertContains(response, "more than 6 hours later")
+
+    def test_old_snapshot_queues_refresh_and_is_shown_meanwhile(self):
+        snapshot = self._age_snapshot(SNAPSHOT_MAX_AGE + timedelta(minutes=1))
+
+        with patch(_REQUEST_REFRESH) as request_refresh:
+            response = self.client.get(self.url)
+
+        request_refresh.assert_called_once_with()
+        self.assertEqual(
+            response.context["snapshot_computed_at"], snapshot["computed_at"]
+        )
+
+    def test_page_says_when_a_refresh_is_running_and_disables_the_button(self):
+        refresh_dashboard_snapshot()
+        cache.set(_DASHBOARD_REFRESH_PENDING_KEY, True)
+
+        response = self.client.get(self.url)
+
+        self.assertTrue(response.context["snapshot_refreshing"])
+        self.assertContains(response, "Being recomputed")
+        self.assertContains(response, "disabled>Refresh now</button>")
+
     def test_snapshot_from_before_the_priority_card_still_renders(self):
         snapshot = refresh_dashboard_snapshot()
         del snapshot["priority_counts"]
@@ -858,7 +916,7 @@ class MetadataDashboardSnapshotViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["priority_counts"], [])
-        self.assertContains(response, "It appears with the next refresh.")
+        self.assertContains(response, "It appears with the next recompute.")
 
     def test_classification_without_metadata_gets_its_own_column(self):
         video = TikTokVideo.objects.create(id_tiktok=1)

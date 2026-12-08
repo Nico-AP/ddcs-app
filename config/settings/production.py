@@ -3,7 +3,7 @@ from pathlib import Path
 from csp.constants import NONE, SELF, UNSAFE_INLINE
 
 from .base import *  # noqa: F403
-from .base import REDIS_URL, STATIC_ROOT, env
+from .base import REDIS_DB, REDIS_URL, STATIC_ROOT, env
 
 # Database
 # ------------------------------------------------------------------------------
@@ -117,10 +117,13 @@ EMAIL_SUBJECT_PREFIX = env.str(
 
 # Cache
 # ------------------------------------------------------------------------------
+# The Redis database of this environment (REDIS_DB), as for Celery: other
+# environments may use the same Redis server, and must not read or overwrite
+# this one's cached values (dashboard snapshot, scraper cool-down, locks).
 CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
-        "LOCATION": REDIS_URL,
+        "LOCATION": REDIS_URL + str(REDIS_DB),
     }
 }
 
