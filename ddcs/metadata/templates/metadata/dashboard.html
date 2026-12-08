@@ -46,14 +46,16 @@
     <div class="d-flex flex-wrap justify-content-between align-items-center mb-3">
       <span class="dashboard-caveat">
         {% if snapshot_computed_at %}
-          Video counts, priorities and classification coverage as of {{ snapshot_computed_at|date:"Y-m-d H:i" }} (refreshed hourly). Sync coverage is live.
+          Video counts, priorities and classification coverage as of {{ snapshot_computed_at|date:"Y-m-d H:i" }}.
+          {% if snapshot_refreshing %}Being recomputed; reload in a few minutes.{% else %}Recomputed when the page is opened more than 6 hours later, or with "Refresh now".{% endif %}
+          Sync coverage is live.
         {% else %}
           Video counts, priorities and classification coverage are being computed. Reload in a few minutes.
         {% endif %}
       </span>
       <form method="post">
         {% csrf_token %}
-        <button type="submit" class="btn btn-sm btn-outline-secondary">Refresh now</button>
+        <button type="submit" class="btn btn-sm btn-outline-secondary"{% if snapshot_refreshing %} disabled{% endif %}>Refresh now</button>
       </form>
     </div>
 
@@ -102,7 +104,7 @@
       {% elif not snapshot_computed_at %}
         <p>Being computed.</p>
       {% else %}
-        <p>No data yet. It appears with the next refresh.</p>
+        <p>No data yet. It appears with the next recompute.</p>
       {% endif %}
       <table class="table table-sm mt-3">
         <thead>

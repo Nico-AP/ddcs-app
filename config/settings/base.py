@@ -372,10 +372,6 @@ CELERY_BEAT_SCHEDULE = {
         "task": "ddcs.metadata.research_api.tasks.reap_stale_query_trackers",
         "schedule": crontab(minute=30),  # hourly, offset from the sync tasks
     },
-    "metadata-refresh-dashboard": {
-        "task": "ddcs.metadata.tasks.refresh_metadata_dashboard",
-        "schedule": crontab(minute=45),  # hourly
-    },
     "scraper-scrape-pending-videos": {
         # No-op unless TIKTOK_SCRAPER_ENABLED is set.
         "task": "ddcs.metadata.scraper.tasks.scrape_pending_videos",
@@ -459,6 +455,18 @@ TIKTOK_SCRAPER_EXTERNAL_LEASE_MINUTES: int = env.int(
 # (milliseconds, PostgreSQL only) before it is cancelled and the request
 # answered with 503. 0 switches the limit off.
 METADATA_API_STATEMENT_TIMEOUT_MS = env.int("METADATA_API_STATEMENT_TIMEOUT_MS", 20000)
+# Longest a single database statement of the dashboard snapshot may
+# run (milliseconds, PostgreSQL only). Its aggregates scan every video, so
+# it is slow; must stay below the task's time limit (``ddcs.metadata.tasks``).
+# Setting it to 0 means no limit (runs until it finishes/the celery task is killed).
+METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS = env.int(
+    "METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS", 20 * 60 * 1000
+)
+# Memory each sort and hash of the dashboard snapshot may use before spilling
+# to disk (PostgreSQL's work_mem, e.g. "32MB"). Applies per sort or hash and
+# per parallel worker; hashes may use twice as much. Empty keeps the
+# database's own value (standard 4MB).
+METADATA_DASHBOARD_WORK_MEM = env.str("METADATA_DASHBOARD_WORK_MEM", "32MB")
 
 
 # Zuse Classification API

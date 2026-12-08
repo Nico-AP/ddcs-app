@@ -6,7 +6,9 @@ priority counts, classification coverage) scan millions of rows, so they are
 never computed in a request:
 ``refresh_dashboard_snapshot`` computes them (from a Celery task, see
 ``ddcs.metadata.tasks.refresh_metadata_dashboard``) and stores the result in
-the cache; the view only reads ``get_dashboard_snapshot``.
+the cache; the view only reads ``get_dashboard_snapshot``. The view queues a
+refresh when it finds none, or one older than ``SNAPSHOT_MAX_AGE``, and
+"Refresh now" in the UI queues one.
 """
 
 from __future__ import annotations
@@ -14,7 +16,9 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from typing import TypedDict
 
+from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import (
     Case,
     Count,
@@ -30,6 +34,7 @@ from django.db.models import (
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
+from ddcs.metadata.db import set_local_statement_timeout, set_local_work_mem
 from ddcs.metadata.models import (
     Keyword,
     ResearchAPIQueryTracker,
@@ -51,10 +56,11 @@ from ddcs.metadata.scraper.service import (
 DEFAULT_WINDOW_DAYS = 90
 
 _SNAPSHOT_CACHE_KEY = "metadata:dashboard:snapshot"
-# Slightly over a day: an hourly Celery task is expected to overwrite this key
-# long before it expires; the timeout is just a safety net if that task
-# doesn't run.
-_SNAPSHOT_CACHE_TIMEOUT = 60 * 60 * 25
+# A visit to the dashboard queues a refresh of a snapshot this old.
+SNAPSHOT_MAX_AGE = timedelta(hours=6)
+# Far longer than SNAPSHOT_MAX_AGE: while a refresh runs, the dashboard shows
+# the old snapshot (with its time stamp) rather than nothing.
+_SNAPSHOT_CACHE_TIMEOUT = 60 * 60 * 24 * 30
 
 
 def default_date_range() -> tuple[date, date]:
@@ -171,7 +177,10 @@ def _scrape_status_counts_by_donation_state(
     *conditions: Exists,
 ) -> dict[tuple[int, str], int]:
     """Number of videos meeting ``conditions`` per donation state and status
-    of their scrape target. Videos without a target are not counted."""
+    of their scrape target. Videos without a target are not counted.
+
+    Nearly every video has a target, so this joins the whole video table to
+    the queue."""
     rows = (
         TikTokVideo.objects.filter(*conditions, scrape_target__isnull=False)
         .annotate(
@@ -227,8 +236,11 @@ def get_priority_counts() -> list[PriorityCount]:
     classified_only = _video_counts_by_donation_state(
         ~HAS_API_INFOS, ~HAS_SCRAPED_INFOS, _HAS_CLASSIFICATION
     )
+    # Without Research API infos = all minus with, like the totals above: a
+    # ``NOT EXISTS`` over the whole queue is the slowest of these queries.
+    all_scrape = _scrape_status_counts_by_donation_state()
     api_scrape = _scrape_status_counts_by_donation_state(HAS_API_INFOS)
-    no_api_scrape = _scrape_status_counts_by_donation_state(~HAS_API_INFOS)
+    no_api_scrape = {key: n - api_scrape.get(key, 0) for key, n in all_scrape.items()}
 
     def count(counts: dict[int, int], states: tuple[int, ...]) -> int:
         return sum(counts.get(state, 0) for state in states)
@@ -629,13 +641,29 @@ def get_dashboard_snapshot() -> DashboardSnapshot | None:
     return cache.get(_SNAPSHOT_CACHE_KEY)
 
 
+def is_snapshot_stale(snapshot: DashboardSnapshot | None) -> bool:
+    """Whether ``snapshot`` is missing or older than ``SNAPSHOT_MAX_AGE``."""
+    return (
+        snapshot is None or timezone.now() - snapshot["computed_at"] > SNAPSHOT_MAX_AGE
+    )
+
+
 def refresh_dashboard_snapshot() -> DashboardSnapshot:
-    """Recompute and cache the expensive aggregates. Slow; not for requests."""
-    snapshot: DashboardSnapshot = {
-        "computed_at": timezone.now(),
-        "origin_counts": get_video_counts_by_origin(),
-        "priority_counts": get_priority_counts(),
-        "classification_by_date": _classification_counts_by_date(),
-    }
+    """Recompute and cache the expensive aggregates. Slow; not for requests.
+
+    The aggregates scan every video, so for the transaction they run in the
+    database's statement timeout (meant for requests) is replaced with
+    ``METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS``, and its ``work_mem`` with
+    ``METADATA_DASHBOARD_WORK_MEM``. That transaction only reads.
+    """
+    with transaction.atomic():
+        set_local_statement_timeout(settings.METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS)
+        set_local_work_mem(settings.METADATA_DASHBOARD_WORK_MEM)
+        snapshot: DashboardSnapshot = {
+            "computed_at": timezone.now(),
+            "origin_counts": get_video_counts_by_origin(),
+            "priority_counts": get_priority_counts(),
+            "classification_by_date": _classification_counts_by_date(),
+        }
     cache.set(_SNAPSHOT_CACHE_KEY, snapshot, _SNAPSHOT_CACHE_TIMEOUT)
     return snapshot

@@ -343,12 +343,26 @@ waits for metadata. A classification without any metadata is not expected; if
 one exists, it is shown as a fourth segment instead of being counted into
 one of the three.
 
-The counts are part of the dashboard snapshot (computed by the hourly
-`refresh_metadata_dashboard` task, or with "Refresh now"), not live. They are
-derived in `get_priority_counts`
-([`dashboard/metrics.py`](../ddcs/metadata/dashboard/metrics.py)) from a few
-aggregates rather than from the priority expression of the API; a test keeps
+The counts are part of the dashboard snapshot, not live. The snapshot is
+computed by the `refresh_metadata_dashboard` task, which runs on no schedule:
+opening the dashboard queues it when there is no snapshot or the snapshot is
+more than 6 hours old (`SNAPSHOT_MAX_AGE`), and "Refresh now" queues it any
+time. Only one refresh is queued at a time. They are derived in `get_priority_counts`
+([`dashboard/metrics.py`](../ddcs/metadata/dashboard/metrics.py)) from a few aggregates rather than from the 
+priority expression of the API; a test keeps
 the two in agreement.
+
+The snapshot's aggregates scan every video (and, for the scrape queue, join
+every video to its target), so they run far longer than a request may. The
+task runs them in one read-only transaction with its own statement timeout,
+`METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS` (default 20 minutes, `0` switches it
+off; PostgreSQL only), and has a time limit of 30 minutes. In the same
+transaction each sort and hash may use `METADATA_DASHBOARD_WORK_MEM` (default
+`32MB`; empty keeps the database's value) before spilling to disk. 
+Compared to the default 4MB, 32MB cuts the batches and passes. The limit applies 
+per sort or hash and per parallel worker (hashes may use twice as much), 
+so raise it with care. If a refresh fails, the dashboard keeps showing the last 
+snapshot, with its time stamp; the worker log has the error.
 
 ### Fields
 

@@ -820,7 +820,7 @@ class StatementTimeoutTestCase(APITestCase):
     @staticmethod
     def _statements(vendor: str) -> list[tuple]:
         """What ``_limit_statement_time`` sends to a database of that vendor."""
-        with patch("ddcs.metadata.api.connection") as database:
+        with patch("ddcs.metadata.db.connection") as database:
             database.vendor = vendor
             StatementTimeoutMixin._limit_statement_time()
         execute = database.cursor.return_value.__enter__.return_value.execute

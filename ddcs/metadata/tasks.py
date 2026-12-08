@@ -31,7 +31,9 @@ _SYNC_LOCK_BUSY_COUNTDOWN = 60
 # (or clicks on "Refresh now") don't pile up identical multi-minute tasks.
 # Expires on its own in case the task dies without clearing it.
 _DASHBOARD_REFRESH_PENDING_KEY = "metadata:dashboard:refresh_pending"
-_DASHBOARD_REFRESH_TIME_LIMIT = 15 * 60
+# Above METADATA_DASHBOARD_STATEMENT_TIMEOUT_MS, so a slow statement is
+# cancelled (and logged) by the database before the task is killed.
+_DASHBOARD_REFRESH_TIME_LIMIT = 30 * 60
 
 
 def _continuation_kwargs(
@@ -293,6 +295,11 @@ def refresh_metadata_dashboard() -> None:
         len(snapshot["origin_counts"]),
         len(snapshot["classification_by_date"]),
     )
+
+
+def is_dashboard_refresh_pending() -> bool:
+    """Whether a dashboard refresh is queued or running."""
+    return bool(cache.get(_DASHBOARD_REFRESH_PENDING_KEY))
 
 
 def request_dashboard_refresh() -> bool:
