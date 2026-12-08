@@ -15,6 +15,7 @@ from ddcs.metadata.dashboard.metrics import (
     get_suspicious_sync_days,
     get_sync_coverage,
     get_sync_video_counts,
+    is_snapshot_stale,
 )
 from ddcs.metadata.dashboard.plots import (
     get_classification_coverage_plot,
@@ -24,7 +25,10 @@ from ddcs.metadata.dashboard.plots import (
 )
 from ddcs.metadata.scraper.service import clear_cooldown
 from ddcs.metadata.scraper.tasks import scrape_pending_videos
-from ddcs.metadata.tasks import request_dashboard_refresh
+from ddcs.metadata.tasks import (
+    is_dashboard_refresh_pending,
+    request_dashboard_refresh,
+)
 
 RESUME_SCRAPER_ACTION = "resume_scraper"
 
@@ -85,14 +89,17 @@ class MetadataDashboardView(DebugOrSuperuserMixin, TemplateView):
         context["end"] = end
 
         # The video-level aggregates are far too slow to compute in a
-        # request; they come from a snapshot a Celery task keeps warm.
+        # request; they come from a snapshot a Celery task computes. Nothing
+        # refreshes it on a schedule: a visit queues a refresh when there is
+        # none or it is too old, and shows the old one meanwhile.
         snapshot = get_dashboard_snapshot()
-        if snapshot is None:
+        if is_snapshot_stale(snapshot):
             request_dashboard_refresh()
             # With CELERY_TASK_ALWAYS_EAGER (local dev) the task has already
-            # run inline, so the snapshot is there now.
+            # run inline, so the new snapshot is there now.
             snapshot = get_dashboard_snapshot()
         context["snapshot_computed_at"] = snapshot and snapshot["computed_at"]
+        context["snapshot_refreshing"] = is_dashboard_refresh_pending()
 
         origin_counts = snapshot["origin_counts"] if snapshot else []
         context["origin_counts"] = origin_counts
