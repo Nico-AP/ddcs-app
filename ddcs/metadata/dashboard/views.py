@@ -9,6 +9,7 @@ from ddcs.metadata.dashboard.metrics import (
     default_date_range,
     fill_classification_coverage,
     get_dashboard_snapshot,
+    get_media_queue,
     get_monitored_keyword_count,
     get_monitored_user_count,
     get_scraper_queue,
@@ -143,5 +144,7 @@ class MetadataDashboardView(DebugOrSuperuserMixin, TemplateView):
         context["scraper_enabled"] = settings.TIKTOK_SCRAPER_ENABLED
         context["resume_scraper_action"] = RESUME_SCRAPER_ACTION
         context["scraper_queue"] = get_scraper_queue()
+        context["media_queue"] = get_media_queue()
+        context["media_max_duration"] = settings.MEDIA_MAX_DURATION_SECONDS
 
         return context
