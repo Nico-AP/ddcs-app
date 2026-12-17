@@ -8,6 +8,12 @@ def fill_caption_fetched_at(apps, schema_editor):
     # Captions of existing rows were fetched in the same scrape that created
     # the row.
     VideoInfosScraped = apps.get_model("ddcs_metadata_scraper", "VideoInfosScraped")
+    if schema_editor.connection.vendor == "postgresql":
+        # The update touches most of a large table and outlasts the
+        # database's statement_timeout. Lifted for this migration's
+        # transaction only.
+        with schema_editor.connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('statement_timeout', '0', true)")
     VideoInfosScraped.objects.filter(
         caption_status__in=["fetched", "none_available"]
     ).update(caption_fetched_at=F("created_at"))
