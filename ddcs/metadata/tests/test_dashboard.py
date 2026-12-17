@@ -15,6 +15,7 @@ from ddcs.metadata.dashboard.metrics import (
     SNAPSHOT_MAX_AGE,
     get_classification_coverage,
     get_dashboard_snapshot,
+    get_media_queue,
     get_monitored_keyword_count,
     get_monitored_user_count,
     get_priority_counts,
@@ -27,6 +28,7 @@ from ddcs.metadata.dashboard.metrics import (
 )
 from ddcs.metadata.dashboard.plots import get_priority_counts_plot
 from ddcs.metadata.donations.models import DonationVideoInfos
+from ddcs.metadata.media.models import MediaFile, MediaTarget
 from ddcs.metadata.models import (
     DataOrigins,
     Keyword,
@@ -1119,3 +1121,57 @@ class ScraperCooldownDashboardTests(TestCase):
         self.request_refresh.assert_called_once_with()
         delay.assert_not_called()
         self.assertIsNotNone(get_cooldown())
+
+
+class GetMediaQueueTests(TestCase):
+    def _target(self, id_tiktok: int, status: str, **fields) -> MediaTarget:
+        video = TikTokVideo.objects.create(
+            id_tiktok=id_tiktok, added_by=DataOrigins.DONATION
+        )
+        return MediaTarget.objects.create(
+            video=video, priority=5, status=status, **fields
+        )
+
+    def test_counts_targets_per_status_leases_and_stored_files(self):
+        stored_at = timezone.now()
+        self._target(1, MediaTarget.Status.PENDING)
+        self._target(
+            2,
+            MediaTarget.Status.PENDING,
+            claimed_until=stored_at + timedelta(minutes=30),
+        )
+        done = self._target(3, MediaTarget.Status.SUCCESS, last_attempted_at=stored_at)
+        for index, size in ((1, 1000), (2, 2000)):
+            MediaFile.objects.create(
+                video=done.video,
+                role=MediaFile.Role.IMAGE,
+                index=index,
+                path=f"slideshows/003/3/3_{index:02d}.jpg",
+                size_bytes=size,
+                sha256="a" * 64,
+                stored_at=stored_at,
+            )
+
+        queue = get_media_queue()
+
+        self.assertEqual(queue["total"], 3)
+        self.assertEqual(
+            {row["status"]: row["count"] for row in queue["by_status"]},
+            dict.fromkeys(MediaTarget.Status.values, 0)
+            | {MediaTarget.Status.PENDING: 2, MediaTarget.Status.SUCCESS: 1},
+        )
+        self.assertEqual(queue["leased"], 1)
+        self.assertEqual(queue["last_success_at"], stored_at)
+        self.assertEqual((queue["stored_files"], queue["stored_bytes"]), (2, 3000))
+
+    def test_empty_queue_is_rendered(self):
+        self.assertEqual(get_media_queue()["stored_bytes"], 0)
+
+        user = get_user_model().objects.create_superuser(
+            username="admin", password="x", email="admin@example.com"
+        )
+        self.client.force_login(user)
+        with patch(_REQUEST_REFRESH):
+            response = self.client.get(reverse("metadata:dashboard"))
+
+        self.assertEqual(response.context["media_queue"]["total"], 0)

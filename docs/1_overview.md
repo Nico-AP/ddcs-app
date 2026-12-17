@@ -38,6 +38,8 @@ For details on the end-to-end data flow that spans donation → metadata → rep
 The two ways metadata is enriched each have their own page:
 [7_research_api_sync.md](7_research_api_sync.md) for the Research API sync and
 [8_scraper.md](8_scraper.md) for the TikTok scraper.
+How video files and slideshows are collected to ddcs-store is described in
+[9_media.md](9_media.md).
 
 ## Stack at a glance
 

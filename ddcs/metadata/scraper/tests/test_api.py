@@ -18,7 +18,7 @@ from ddcs.metadata.scraper.models import (
     VideoStatisticsScraped,
 )
 from ddcs.metadata.scraper.service import INTERNAL_SCRAPER_LABEL
-from ddcs.metadata.scraper.test_service import (
+from ddcs.metadata.scraper.tests.test_service import (
     _PAYLOAD,
     _VTT,
     _WATCHED_AT,
