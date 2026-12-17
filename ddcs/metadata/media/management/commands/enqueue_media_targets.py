@@ -82,7 +82,7 @@ class Command(BaseCommand):
         if reset_too_long:
             self._reset_too_long(dry_run=dry_run)
 
-        videos = created = already_queued = 0
+        videos = created = already_queued = out_of_scope = 0
         last_pk = 0
         chunks = 0
         while True:
@@ -99,6 +99,7 @@ class Command(BaseCommand):
             videos += len(pks)
             created += result.created
             already_queued += result.already_queued
+            out_of_scope += result.out_of_scope
             chunks += 1
             if chunks % _PROGRESS_EVERY == 0:
                 self.stdout.write(f"  {videos} videos read, {created} to queue ...")
@@ -106,7 +107,7 @@ class Command(BaseCommand):
         created_label = "Targets to create" if dry_run else "Targets created"
         self.stdout.write(
             f"Videos read: {videos}\n"
-            f"Out of scope: {videos - created - already_queued}\n"
+            f"Out of scope: {out_of_scope}\n"
             f"Already queued: {already_queued}\n"
             f"{created_label}: {created}"
         )

@@ -1,3 +1,6 @@
+import json
+from typing import Any
+
 from django.conf import settings
 from drf_spectacular.utils import extend_schema
 from rest_framework import authentication, permissions
@@ -6,14 +9,20 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ddcs.metadata.media.serializers import (
+    MediaResultsEnvelopeSerializer,
+    MediaResultSerializer,
+    MediaResultsRequestSerializer,
+    MediaResultsResponseSerializer,
     MediaTargetClaimRequestSerializer,
     MediaTargetClaimResponseSerializer,
 )
 from ddcs.metadata.media.service import (
     claim_media_targets,
     media_paths,
+    record_media_result,
     videos_needing_caption,
 )
+from ddcs.metadata.scraper.service import ExternalResultStatus
 
 SYNC_PERMISSION = "ddcs_metadata_media.sync_media_targets"
 
@@ -73,3 +82,67 @@ class MediaTargetClaimView(MediaWorkerAPIView):
                 {"lease_expires_at": lease_expires_at, "results": results}
             ).data
         )
+
+
+class MediaResultsView(MediaWorkerAPIView):
+    """
+    Submit what was collected for previously claimed videos.
+
+    * Requires token authentication and the permission
+      "Can claim media targets and submit media results".
+    * `scraper_id` must be the name the videos were claimed under; results
+      for videos claimed by another account or name are not accepted.
+    * One entry per video, with an `outcome`:
+      `success` (with the raw `data`, the stored files in `media`, and the
+      `caption` if the claim asked for it),
+      `unavailable` (TikTok reports the video as gone or private; checked
+      again once the rest of the queue is done, a limited number of times),
+      `failed` (with the `error_stage` it failed in; only that stage's
+      attempts count),
+      `too_long` (longer than the claim's `max_duration`; send the `data`
+      too, to store the page as a new scrape) or
+      `released` (not worked on, e.g. because TikTok blocked the worker or
+      the upload failed: the video returns to the queue without counting as
+      an attempt).
+    * A success's files must be at the paths the claim handed out: a video
+      at `paths.video`, a slideshow's files in `paths.slideshow_dir`.
+    * Entries are handled independently. The response lists, in the same
+      order, what became of each: `stored`, `recorded`, `released`,
+      `already_done`, `not_claimed` or `invalid` (see `detail`).
+    """
+
+    @extend_schema(
+        request=MediaResultsRequestSerializer,
+        responses=MediaResultsResponseSerializer,
+    )
+    def post(self, request: Request) -> Response:
+        envelope = MediaResultsEnvelopeSerializer(data=request.data)
+        envelope.is_valid(raise_exception=True)
+        label = envelope.validated_data["scraper_id"]
+        return Response(
+            {
+                "results": [
+                    self._record(request, label, item)
+                    for item in envelope.validated_data["results"]
+                ]
+            }
+        )
+
+    @staticmethod
+    def _record(request: Request, label: str, item: Any) -> dict[str, Any]:  # noqa: ANN401
+        serializer = MediaResultSerializer(data=item)
+        if not serializer.is_valid():
+            id_tiktok = item.get("id_tiktok") if isinstance(item, dict) else None
+            return {
+                "id_tiktok": id_tiktok if isinstance(id_tiktok, int) else None,
+                "status": ExternalResultStatus.INVALID,
+                "detail": json.dumps(serializer.errors),
+            }
+        status, detail = record_media_result(
+            request.user, label, serializer.validated_data
+        )
+        return {
+            "id_tiktok": serializer.validated_data["id_tiktok"],
+            "status": status,
+            "detail": detail,
+        }

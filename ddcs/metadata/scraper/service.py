@@ -27,6 +27,7 @@ from ddcs.metadata.models import (
     TikTokHashtag,
     TikTokMusic,
     TikTokUser,
+    TikTokVideo,
 )
 from ddcs.metadata.scraper.config import (
     PRIORITY_MIN_OCCURRENCES,
@@ -57,6 +58,16 @@ logger = logging.getLogger(__name__)
 
 _ENQUEUE_CHUNK_SIZE = 500
 _RESET_CHUNK_SIZE = 500
+
+# The fields of ``VideoInfosScraped`` that hold the caption.
+_CAPTION_FIELDS = (
+    "caption_status",
+    "caption_vtt",
+    "caption_language",
+    "caption_is_auto_generated",
+    "caption_fetched_at",
+    "voice_to_text",
+)
 
 # Keys dropped from the stored raw payload: large encoding details that are
 # of no analytical use. URL values (signed, short-lived) are dropped too.
@@ -625,7 +636,7 @@ def _store_external_success(
 
     try:
         ScraperService._store(  # noqa: SLF001
-            target, data, _external_caption(result.get("caption"))
+            target, data, external_caption(result.get("caption"))
         )
     except Exception as e:
         logger.exception(
@@ -636,7 +647,7 @@ def _store_external_success(
     return status.STORED, ""
 
 
-def _external_caption(caption: Mapping[str, Any] | None) -> dict[str, Any]:
+def external_caption(caption: Mapping[str, Any] | None) -> dict[str, Any]:
     """An externally scraped caption as ``VideoInfosScraped`` fields."""
     status = VideoInfosScraped.CaptionStatus
     if not caption:
@@ -877,13 +888,23 @@ class ScraperService:
     def _store(
         cls, target: ScrapeTarget, data: dict[str, Any], caption: dict[str, Any]
     ) -> None:
-        video = target.video
-        caption_status = VideoInfosScraped.CaptionStatus
-        if caption.get("caption_status") in (
-            caption_status.FETCHED,
-            caption_status.NONE_AVAILABLE,
-        ):
-            caption = {"caption_fetched_at": timezone.now(), **caption}
+        cls.store_video(target.video, data, caption)
+        cls._mark(target, ScrapeTarget.Status.SUCCESS)
+
+    @classmethod
+    @transaction.atomic
+    def store_video(
+        cls, video: TikTokVideo, data: dict[str, Any], caption: dict[str, Any]
+    ) -> None:
+        """Store one scrape of ``video``: infos, statistics, user, music, hashtags.
+
+        ``data`` is the page's itemStruct, ``caption`` the caption as
+        ``VideoInfosScraped`` fields. Without a fetched caption (or the
+        finding that there is none), the new infos take the caption of the
+        newest scrape that has one: the prioritised video API serves the
+        newest infos, which would otherwise hide it.
+        """
+        caption = cls._settled_caption(video, caption)
         VideoInfosScraped.objects.create(
             video=video, **cls._clean_video(data), **caption
         )
@@ -914,7 +935,39 @@ class ScraperService:
         if hashtags:
             video.hashtags.add(*hashtags)
 
-        cls._mark(target, ScrapeTarget.Status.SUCCESS)
+    @classmethod
+    @transaction.atomic
+    def store_statistics(cls, video: TikTokVideo, data: dict[str, Any]) -> None:
+        """Store only the statistics of a scrape of ``video``, as a new row.
+
+        For a video whose infos are known already: its statistics change
+        between scrapes, the rest rarely does.
+        """
+        VideoStatisticsScraped.objects.create(
+            video=video, **cls._clean_video_statistics(data)
+        )
+        video.scraped_at = timezone.now()
+        video.save(update_fields=["scraped_at", "updated_at"])
+
+    @staticmethod
+    def _settled_caption(video: TikTokVideo, caption: dict[str, Any]) -> dict[str, Any]:
+        """``caption`` with its fetch time, or an earlier scrape's caption.
+
+        A caption is settled once it was fetched, or TikTok was found to have
+        none. A new settled one is dated now; otherwise the newest settled
+        one is copied, with its original fetch time.
+        """
+        status = VideoInfosScraped.CaptionStatus
+        settled = (status.FETCHED, status.NONE_AVAILABLE)
+        if caption.get("caption_status") in settled:
+            return {"caption_fetched_at": timezone.now(), **caption}
+        earlier = (
+            VideoInfosScraped.objects.filter(video=video, caption_status__in=settled)
+            .order_by("-created_at", "-id")
+            .values(*_CAPTION_FIELDS)
+            .first()
+        )
+        return earlier or caption
 
     @staticmethod
     def _mark(

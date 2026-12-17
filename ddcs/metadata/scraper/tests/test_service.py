@@ -551,6 +551,24 @@ class ScraperServiceCaptionTests(TestCase):
         self.assertEqual(infos.caption_status, CaptionStatus.NOT_REQUESTED)
         self.assertEqual(infos.voice_to_text, "")
 
+    def test_without_new_caption_the_newest_settled_one_is_kept(self):
+        fetched_at = timezone.now() - timedelta(days=30)
+        VideoInfosScraped.objects.create(
+            video=self.video,
+            caption_status=CaptionStatus.FETCHED,
+            caption_vtt=_VTT,
+            voice_to_text="Hallo zusammen",
+            caption_fetched_at=fetched_at,
+        )
+        service, _ = _service(_success(), caption=_CAPTION, fetch_captions=False)
+
+        service.scrape_batch(limit=10)
+
+        newest = VideoInfosScraped.objects.order_by("-created_at", "-id").first()
+        self.assertEqual(newest.caption_status, CaptionStatus.FETCHED)
+        self.assertEqual(newest.voice_to_text, "Hallo zusammen")
+        self.assertEqual(newest.caption_fetched_at, fetched_at)
+
     @override_settings(TIKTOK_SCRAPER_FETCH_CAPTIONS=False)
     def test_setting_is_the_default_for_fetching_captions(self):
         self.assertFalse(ScraperService(scraper=Mock()).fetch_captions)

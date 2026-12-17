@@ -2,27 +2,36 @@
 
 from __future__ import annotations
 
+import logging
+import re
 from datetime import timedelta
 from itertools import batched
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Max, Q
+from django.db.models import Max, Q, TextChoices
 from django.utils import timezone
 
 from ddcs.metadata.donations.models import DonationVideoInfos
-from ddcs.metadata.media.models import MediaTarget
+from ddcs.metadata.media.models import MediaFile, MediaTarget
 from ddcs.metadata.models import TikTokVideo
 from ddcs.metadata.research_api.models import APIVideoInfos
 from ddcs.metadata.scraper.models import ScrapeTarget, VideoInfosScraped
+from ddcs.metadata.scraper.service import (
+    ExternalResultStatus,
+    ScraperService,
+    external_caption,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import datetime
 
     from django.contrib.auth.models import AbstractBaseUser
     from django.db.models import QuerySet
+
+logger = logging.getLogger(__name__)
 
 BASELINE_PRIORITY = 5
 
@@ -302,6 +311,31 @@ def media_paths(id_tiktok: int) -> dict[str, str]:
     }
 
 
+def slideshow_file_index(id_tiktok: int, path: str) -> int | None:
+    """Which slideshow file ``path`` is, if it is one the app handed out.
+
+    Returns the image number (from 1) for ``<slideshow_dir><id>_<nn>.<ext>``,
+    0 for the music (``<slideshow_dir><id>_audio.<ext>``), and ``None`` for
+    any other path.
+    """
+    folder = re.escape(media_paths(id_tiktok)["slideshow_dir"])
+    match = re.fullmatch(
+        rf"{folder}{id_tiktok}_(?:(?P<number>\d{{2,}})|audio)\.[a-z0-9]{{1,5}}", path
+    )
+    if match is None:
+        return None
+    if match["number"] is None:
+        return 0
+    return int(match["number"]) or None
+
+
+# A caption is settled once it was fetched, or TikTok was found to have none.
+_SETTLED_CAPTION = (
+    VideoInfosScraped.CaptionStatus.FETCHED,
+    VideoInfosScraped.CaptionStatus.NONE_AVAILABLE,
+)
+
+
 def videos_needing_caption(video_pks: Sequence[int]) -> set[int]:
     """The videos whose caption is still to be fetched.
 
@@ -309,10 +343,6 @@ def videos_needing_caption(video_pks: Sequence[int]) -> set[int]:
     caption or failed to download it, or when it has no scrape yet. A
     scrape that found none, or fetched one, settles it.
     """
-    settled = (
-        VideoInfosScraped.CaptionStatus.FETCHED,
-        VideoInfosScraped.CaptionStatus.NONE_AVAILABLE,
-    )
     newest_status: dict[int, str] = {}
     rows = (
         VideoInfosScraped.objects.filter(video_id__in=video_pks)
@@ -321,4 +351,273 @@ def videos_needing_caption(video_pks: Sequence[int]) -> set[int]:
     )
     for video_id, caption_status in rows:
         newest_status.setdefault(video_id, caption_status)
-    return {pk for pk in video_pks if newest_status.get(pk) not in settled}
+    return {pk for pk in video_pks if newest_status.get(pk) not in _SETTLED_CAPTION}
+
+
+# A worker reports the status the target ends its attempt in, or that it
+# released the target: not worked on, e.g. because TikTok blocked the worker
+# or the upload failed, so back to the queue without counting an attempt.
+RELEASED = "released"
+OUTCOME_CHOICES = [
+    *(
+        choice
+        for choice in MediaTarget.Status.choices
+        if choice[0] != MediaTarget.Status.PENDING
+    ),
+    (RELEASED, "Released"),
+]
+
+
+class MediaKind(TextChoices):
+    VIDEO = "video"
+    SLIDESHOW = "slideshow"
+
+
+def _is_done(target: MediaTarget) -> bool:
+    """Whether a target takes no further results."""
+    if target.status in (MediaTarget.Status.SUCCESS, MediaTarget.Status.TOO_LONG):
+        return True
+    if target.status == MediaTarget.Status.UNAVAILABLE:
+        # Takes a result only for a re-check: claimed again since the last
+        # check (which ended the lease), with checks left.
+        return (
+            target.claimed_until is None
+            or target.unavailable_checks >= settings.MEDIA_UNAVAILABLE_MAX_CHECKS
+        )
+    return False
+
+
+_STAGE_ATTEMPTS = {
+    MediaTarget.Stage.PAGE: "page_attempts",
+    MediaTarget.Stage.DOWNLOAD: "download_attempts",
+    MediaTarget.Stage.COMPRESS: "compress_attempts",
+}
+
+
+def _finish(  # noqa: PLR0913
+    target: MediaTarget,
+    status: MediaTarget.Status,
+    *,
+    stage: str = "",
+    error_type: str = "",
+    error_msg: str = "",
+    tiktok_status_code: int | None = None,
+) -> None:
+    """Record the end of an attempt; the lease ends, who held it stays on record."""
+    target.status = status
+    if stage:
+        attempts = _STAGE_ATTEMPTS[MediaTarget.Stage(stage)]
+        setattr(target, attempts, getattr(target, attempts) + 1)
+    if status == MediaTarget.Status.UNAVAILABLE:
+        target.unavailable_checks += 1
+    target.last_attempted_at = timezone.now()
+    target.last_error_stage = stage
+    target.last_error_type = error_type
+    target.last_error_msg = error_msg
+    target.tiktok_status_code = tiktok_status_code
+    target.claimed_until = None
+    target.save()
+
+
+@transaction.atomic
+def record_media_result(
+    user: AbstractBaseUser, label: str, result: Mapping[str, Any]
+) -> tuple[ExternalResultStatus, str]:
+    """Store what a worker reports for one target it claimed.
+
+    ``result`` has the shape validated by
+    ``ddcs.metadata.media.serializers.MediaResultSerializer``. Only the
+    account and worker name (``label``) that hold the claim may report on a
+    target: a worker whose lease ran out can't report on a target another
+    worker of the same account has claimed since. A lease that ran out does
+    not matter as long as nobody has taken or finished the target since.
+
+    Returns what was done and a detail message (empty unless there is
+    something to explain).
+    """
+    status = ExternalResultStatus
+    target = (
+        MediaTarget.objects.select_for_update(of=("self",))
+        .select_related("video")
+        .filter(
+            video__id_tiktok=result["id_tiktok"],
+            claimed_by=user,
+            claimed_by_label=label,
+        )
+        .first()
+    )
+    if target is None:
+        return status.NOT_CLAIMED, "No target for this video is claimed by you."
+    if _is_done(target):
+        return status.ALREADY_DONE, f"Target is already '{target.status}'."
+
+    outcome = result["outcome"]
+    if outcome == MediaTarget.Status.SUCCESS:
+        return _store_success(target, label, result)
+    if outcome == MediaTarget.Status.TOO_LONG and result.get("data"):
+        return _store_too_long(target, result)
+    if outcome == RELEASED:
+        target.claimed_until = None
+        target.save(update_fields=["claimed_until", "updated_at"])
+        return status.RELEASED, ""
+
+    failed = outcome == MediaTarget.Status.FAILED
+    _finish(
+        target,
+        MediaTarget.Status(outcome),
+        stage=result["error_stage"] if failed else "",
+        error_type=(result.get("error_type") or "") if failed else "",
+        error_msg=(result.get("error_msg") or "") if failed else "",
+        tiktok_status_code=result.get("tiktok_status_code"),
+    )
+    return status.RECORDED, ""
+
+
+def _store_success(
+    target: MediaTarget, label: str, result: Mapping[str, Any]
+) -> tuple[ExternalResultStatus, str]:
+    status = ExternalResultStatus
+    video = target.video
+    if not _is_data_of(video, result["data"]):
+        return status.INVALID, _OTHER_DATA
+    try:
+        with transaction.atomic():
+            _store_scraped_metadata(video, result)
+            _create_media_files(video, result["media"], label)
+    except Exception as e:
+        logger.exception("Could not store media result for video %s.", video.id_tiktok)
+        _finish(
+            target,
+            MediaTarget.Status.FAILED,
+            stage=MediaTarget.Stage.PAGE,
+            error_type=type(e).__name__,
+            error_msg=str(e),
+        )
+        return status.INVALID, f"Data could not be stored ({type(e).__name__})."
+
+    _finish(target, MediaTarget.Status.SUCCESS)
+    return status.STORED, ""
+
+
+def _store_too_long(
+    target: MediaTarget, result: Mapping[str, Any]
+) -> tuple[ExternalResultStatus, str]:
+    """Record a video as too long, and store the page the worker loaded.
+
+    The page gives a new data point for the video's statistics, as on a
+    success. If it can't be stored, the video is still recorded as too long.
+    """
+    status = ExternalResultStatus
+    video = target.video
+    if not _is_data_of(video, result["data"]):
+        return status.INVALID, _OTHER_DATA
+    try:
+        with transaction.atomic():
+            _store_scraped_metadata(video, result)
+    except Exception as e:
+        logger.exception("Could not store the page of video %s.", video.id_tiktok)
+        _finish(target, MediaTarget.Status.TOO_LONG)
+        return status.RECORDED, f"Data could not be stored ({type(e).__name__})."
+    _finish(target, MediaTarget.Status.TOO_LONG)
+    return status.STORED, ""
+
+
+_OTHER_DATA = "'data' must be the video's itemStruct ('id' differs)."
+
+
+def _is_data_of(video: TikTokVideo, data: Mapping[str, Any]) -> bool:
+    """Whether ``data`` is the video's page data, not another video's."""
+    return str(data.get("id")) == str(video.id_tiktok)
+
+
+def _store_scraped_metadata(video: TikTokVideo, result: Mapping[str, Any]) -> None:
+    """Store the metadata from the page the worker loaded as a scrape of the video.
+
+    The statistics always get a new row: they are what changes between
+    scrapes. The infos (with the trimmed page data) only get one if the
+    video has none yet; for millions of videos, repeating them would cost
+    gigabytes for little that changes. A caption the worker fetched for a
+    video with infos goes into its newest infos instead.
+    """
+    data = result["data"]
+    caption = external_caption(result.get("caption"))
+    newest = (
+        VideoInfosScraped.objects.filter(video=video)
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    if newest is None:
+        ScraperService.store_video(video, data, caption)
+    else:
+        ScraperService.store_statistics(video, data)
+        if (
+            caption["caption_status"] in _SETTLED_CAPTION
+            and newest.caption_status not in _SETTLED_CAPTION
+        ):
+            _set_caption(newest, caption)
+    _finish_scrape_target(video)
+
+
+def _set_caption(infos: VideoInfosScraped, caption: Mapping[str, Any]) -> None:
+    """Put a newly fetched caption (or the finding that there is none) on ``infos``."""
+    for field, value in caption.items():
+        setattr(infos, field, value)
+    infos.caption_fetched_at = timezone.now()
+    infos.save()
+
+
+def _finish_scrape_target(video: TikTokVideo) -> None:
+    """Count the page as the video's metadata scrape, if one is still due.
+
+    A metadata target another scraper holds a running lease on is left
+    alone; that scraper's result is then stored as well.
+    """
+    now = timezone.now()
+    target = (
+        ScrapeTarget.objects.select_for_update(of=("self",))
+        .filter(video=video)
+        .exclude(status__in=[ScrapeTarget.Status.SUCCESS])
+        .filter(Q(claimed_until__isnull=True) | Q(claimed_until__lt=now))
+        .first()
+    )
+    if target is not None:
+        ScraperService._mark(target, ScrapeTarget.Status.SUCCESS)  # noqa: SLF001
+
+
+def _create_media_files(
+    video: TikTokVideo, media: Mapping[str, Any], label: str
+) -> None:
+    """Record the files the worker stored."""
+    now = timezone.now()
+    source = media.get("source") or {}
+    encoder = media.get("encoder") or {}
+    files = []
+    for report in media["files"]:
+        if media["kind"] == MediaKind.VIDEO:
+            index = 0
+        else:
+            index = slideshow_file_index(video.id_tiktok, report["path"])
+        files.append(
+            MediaFile(
+                video=video,
+                role=report["role"],
+                index=index,
+                path=report["path"],
+                size_bytes=report["size_bytes"],
+                sha256=report["sha256"],
+                width=report.get("width"),
+                height=report.get("height"),
+                fps=report.get("fps"),
+                duration=report.get("duration"),
+                audio_mode=report.get("audio_mode") or "",
+                audio_codec=report.get("audio_codec") or "",
+                source_variant=source.get("variant", ""),
+                source_codec=source.get("codec") or "",
+                source_size_bytes=source.get("size_bytes"),
+                ffmpeg_version=encoder.get("ffmpeg_version", ""),
+                settings_id=encoder.get("settings_id", ""),
+                stored_by_label=label,
+                stored_at=now,
+            )
+        )
+    MediaFile.objects.bulk_create(files)
