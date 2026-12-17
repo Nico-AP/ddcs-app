@@ -1,0 +1,96 @@
+"""Queue the videos whose media files should be stored.
+
+Semantics
+---------
+* In scope are videos watched, liked or bookmarked by a donor within the
+  study window, and videos listed in Datapods. Every such video without a
+  media target gets one.
+* All targets start with the same priority; within it the queue is ordered
+  by donor count and last interaction within the window (see
+  ``ddcs.metadata.media.service.enqueue_media_targets``). Videos only in
+  Datapods have neither and come after the window's videos.
+* The ranking comes from the donation infos and scrape targets, which
+  donations update one at a time and can miss or double-count. Run
+  ``record_donated_videos`` first, which recounts all stored donations.
+* Existing targets keep their status and ranking. Running the command again
+  (after ``record_donated_videos``) queues videos that came in since, e.g.
+  from late donations or imports; the ranking of existing targets is not
+  updated.
+* The videos are read in chunks of primary keys, each written on its own.
+  An interrupted run is simply started again. Workers may keep running
+  meanwhile.
+* ``--dry-run`` counts what would be queued; nothing is written.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from django.core.management.base import BaseCommand, CommandError
+
+from ddcs.metadata.media.service import enqueue_media_targets
+from ddcs.metadata.models import TikTokVideo
+
+if TYPE_CHECKING:
+    from django.core.management import CommandParser
+
+# Progress is printed after this many chunks.
+_PROGRESS_EVERY = 100
+
+
+class Command(BaseCommand):
+    help = (
+        "Queue every video from the study window or Datapods that has no media "
+        "target yet. Use --dry-run to only count."
+    )
+
+    def add_arguments(self, parser: CommandParser) -> None:
+        parser.add_argument(
+            "--chunk-size",
+            type=int,
+            default=5000,
+            help="Videos read and written at a time (default: 5000).",
+        )
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Only count what would be queued; nothing is written.",
+        )
+
+    def handle(self, *args, chunk_size: int, dry_run: bool, **options) -> None:
+        if chunk_size < 1:
+            msg = "--chunk-size must be at least 1."
+            raise CommandError(msg)
+
+        videos = created = already_queued = 0
+        last_pk = 0
+        chunks = 0
+        while True:
+            # Keyset pagination: every chunk is a short index range scan.
+            pks = list(
+                TikTokVideo.objects.filter(pk__gt=last_pk)
+                .order_by("pk")
+                .values_list("pk", flat=True)[:chunk_size]
+            )
+            if not pks:
+                break
+            last_pk = pks[-1]
+            result = enqueue_media_targets(pks, dry_run=dry_run)
+            videos += len(pks)
+            created += result.created
+            already_queued += result.already_queued
+            chunks += 1
+            if chunks % _PROGRESS_EVERY == 0:
+                self.stdout.write(f"  {videos} videos read, {created} to queue ...")
+
+        created_label = "Targets to create" if dry_run else "Targets created"
+        self.stdout.write(
+            f"Videos read: {videos}\n"
+            f"Out of scope: {videos - created - already_queued}\n"
+            f"Already queued: {already_queued}\n"
+            f"{created_label}: {created}"
+        )
+        if dry_run:
+            self.stdout.write("Dry run: nothing written.")
+            return
+        self.stdout.write(self.style.SUCCESS("Done."))
