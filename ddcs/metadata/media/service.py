@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+from itertools import batched
 from typing import TYPE_CHECKING, NamedTuple
+
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Max, Q
+from django.utils import timezone
 
 from ddcs.metadata.donations.models import DonationVideoInfos
 from ddcs.metadata.media.models import MediaTarget
 from ddcs.metadata.models import TikTokVideo
-from ddcs.metadata.scraper.models import ScrapeTarget
+from ddcs.metadata.research_api.models import APIVideoInfos
+from ddcs.metadata.scraper.models import ScrapeTarget, VideoInfosScraped
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime
+
+    from django.contrib.auth.models import AbstractBaseUser
+    from django.db.models import QuerySet
 
 BASELINE_PRIORITY = 5
 
@@ -112,3 +123,161 @@ def _new_targets(
             target.donor_count = max(occurrences.get(pk, 0), 1)
         targets.append(target)
     return targets
+
+
+_UPDATE_CHUNK_SIZE = 500
+
+
+def _queue_key(target: MediaTarget) -> tuple:
+    """Sorts targets the way the queue indexes order them."""
+    interaction = target.last_interaction_at
+    return (
+        -target.priority,
+        -target.donor_count,
+        -interaction.timestamp() if interaction else 0,
+        target.pk,
+    )
+
+
+def _due_querysets(now: datetime) -> list[QuerySet[MediaTarget]]:
+    """Pending targets, and failed ones due for another try, in queue order.
+
+    Read separately so that each read follows one of the queue indexes
+    (``MediaTarget.Meta.indexes``) and stops after the rows needed. A failed
+    target is due once ``MEDIA_RETRY_AFTER_HOURS`` have passed, unless one
+    of its stages reached its attempt limit.
+    """
+    lease_free = Q(claimed_until__isnull=True) | Q(claimed_until__lt=now)
+    retry_after = timedelta(hours=settings.MEDIA_RETRY_AFTER_HOURS)
+    failed_due = Q(
+        status=MediaTarget.Status.FAILED,
+        last_attempted_at__lt=now - retry_after,
+        page_attempts__lt=settings.MEDIA_MAX_PAGE_ATTEMPTS,
+        download_attempts__lt=settings.MEDIA_MAX_DOWNLOAD_ATTEMPTS,
+        compress_attempts__lt=settings.MEDIA_MAX_COMPRESS_ATTEMPTS,
+    )
+    return [
+        MediaTarget.objects.filter(status_filter)
+        .filter(lease_free)
+        .select_related("video")
+        # Two workers asking at the same moment get different targets
+        # instead of waiting for each other.
+        .select_for_update(skip_locked=True, of=("self",))
+        .order_by("-priority", "-donor_count", "-last_interaction_at", "id")
+        for status_filter in (Q(status=MediaTarget.Status.PENDING), failed_due)
+    ]
+
+
+def _unavailable_due(now: datetime) -> QuerySet[MediaTarget]:
+    """Unavailable targets to check again, fewest checks first."""
+    lease_free = Q(claimed_until__isnull=True) | Q(claimed_until__lt=now)
+    return (
+        MediaTarget.objects.filter(
+            status=MediaTarget.Status.UNAVAILABLE,
+            unavailable_checks__lt=settings.MEDIA_UNAVAILABLE_MAX_CHECKS,
+        )
+        .filter(lease_free)
+        .select_related("video")
+        .select_for_update(skip_locked=True, of=("self",))
+        .order_by("unavailable_checks", "last_attempted_at", "id")
+    )
+
+
+def known_durations(video_pks: Sequence[int]) -> dict[int, int]:
+    """Video -> longest duration known from scraping or the Research API."""
+    durations: dict[int, int] = {}
+    for model in (VideoInfosScraped, APIVideoInfos):
+        rows = (
+            model.objects.filter(video_id__in=video_pks, duration__isnull=False)
+            .values("video_id")
+            .annotate(longest=Max("duration"))
+            .values_list("video_id", "longest")
+        )
+        for video_id, duration in rows:
+            durations[video_id] = max(duration, durations.get(video_id, 0))
+    return durations
+
+
+def _drop_too_long(targets: list[MediaTarget]) -> list[MediaTarget]:
+    """Mark targets known to be longer than the cap as too long; return the rest."""
+    cap = settings.MEDIA_MAX_DURATION_SECONDS
+    if cap is None or not targets:
+        return targets
+    durations = known_durations([t.video_id for t in targets])
+    too_long = [t.pk for t in targets if durations.get(t.video_id, 0) > cap]
+    MediaTarget.objects.filter(pk__in=too_long).update(
+        status=MediaTarget.Status.TOO_LONG, updated_at=timezone.now()
+    )
+    return [t for t in targets if t.pk not in too_long]
+
+
+def _next_due(now: datetime, limit: int, skip: list[int]) -> list[MediaTarget]:
+    candidates = [
+        target
+        for queryset in _due_querysets(now)
+        for target in queryset.exclude(pk__in=skip)[:limit]
+    ]
+    targets = sorted(candidates, key=_queue_key)[:limit]
+    if len(targets) < limit:
+        targets += list(
+            _unavailable_due(now).exclude(pk__in=skip)[: limit - len(targets)]
+        )
+    return targets
+
+
+@transaction.atomic
+def claim_media_targets(
+    user: AbstractBaseUser, limit: int, label: str = ""
+) -> tuple[list[MediaTarget], datetime]:
+    """Lease the next ``limit`` due targets to a media worker.
+
+    Queue order: pending targets and failed ones due for another try, by
+    ``priority``, then ``donor_count``, then ``last_interaction_at``. Only
+    once none of those is due, targets TikTok reported as unavailable are
+    checked again, fewest checks first. Targets somebody else holds a
+    running lease on are passed over.
+
+    With ``MEDIA_MAX_DURATION_SECONDS`` set, targets whose duration is
+    already known (from scraping or the Research API) and longer are not
+    handed out but set to ``too_long``. The worker checks the others after
+    loading the page.
+
+    ``label`` is the name the worker gave itself; it is stored for
+    information only. Returns the targets in queue order and the time the
+    lease runs out.
+    """
+    now = timezone.now()
+    targets: list[MediaTarget] = []
+    seen: list[int] = []
+    while len(targets) < limit:
+        candidates = _next_due(now, limit - len(targets), seen)
+        if not candidates:
+            break
+        seen += [t.pk for t in candidates]
+        targets += _drop_too_long(candidates)
+
+    claimed_until = now + timedelta(minutes=settings.MEDIA_LEASE_MINUTES)
+    for chunk in batched(targets, _UPDATE_CHUNK_SIZE):
+        MediaTarget.objects.filter(pk__in=[t.pk for t in chunk]).update(
+            claimed_by=user,
+            claimed_by_label=label,
+            claimed_until=claimed_until,
+            updated_at=now,
+        )
+    for target in targets:
+        target.claimed_by = user
+        target.claimed_by_label = label
+        target.claimed_until = claimed_until
+    return targets, claimed_until
+
+
+def requeue_too_long_targets() -> int:
+    """Put every ``too_long`` target back to ``pending``.
+
+    For when the length cap was raised or removed. Targets still above the
+    cap are set to ``too_long`` again when they come up in the queue.
+    Returns the number of targets reset.
+    """
+    return MediaTarget.objects.filter(status=MediaTarget.Status.TOO_LONG).update(
+        status=MediaTarget.Status.PENDING, updated_at=timezone.now()
+    )

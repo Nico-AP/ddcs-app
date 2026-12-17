@@ -19,6 +19,10 @@ Semantics
 * The videos are read in chunks of primary keys, each written on its own.
   An interrupted run is simply started again. Workers may keep running
   meanwhile.
+* ``--reset-too-long`` first puts every ``too_long`` target back to
+  ``pending``, for when ``MEDIA_MAX_DURATION_SECONDS`` was raised or
+  removed. Targets still above the cap become ``too_long`` again when they
+  come up in the queue.
 * ``--dry-run`` counts what would be queued; nothing is written.
 """
 
@@ -28,7 +32,8 @@ from typing import TYPE_CHECKING
 
 from django.core.management.base import BaseCommand, CommandError
 
-from ddcs.metadata.media.service import enqueue_media_targets
+from ddcs.metadata.media.models import MediaTarget
+from ddcs.metadata.media.service import enqueue_media_targets, requeue_too_long_targets
 from ddcs.metadata.models import TikTokVideo
 
 if TYPE_CHECKING:
@@ -52,15 +57,30 @@ class Command(BaseCommand):
             help="Videos read and written at a time (default: 5000).",
         )
         parser.add_argument(
+            "--reset-too-long",
+            action="store_true",
+            help="Put targets marked too long back in the queue first.",
+        )
+        parser.add_argument(
             "--dry-run",
             action="store_true",
             help="Only count what would be queued; nothing is written.",
         )
 
-    def handle(self, *args, chunk_size: int, dry_run: bool, **options) -> None:
+    def handle(
+        self,
+        *args,
+        chunk_size: int,
+        reset_too_long: bool,
+        dry_run: bool,
+        **options,
+    ) -> None:
         if chunk_size < 1:
             msg = "--chunk-size must be at least 1."
             raise CommandError(msg)
+
+        if reset_too_long:
+            self._reset_too_long(dry_run=dry_run)
 
         videos = created = already_queued = 0
         last_pk = 0
@@ -94,3 +114,14 @@ class Command(BaseCommand):
             self.stdout.write("Dry run: nothing written.")
             return
         self.stdout.write(self.style.SUCCESS("Done."))
+
+    def _reset_too_long(self, *, dry_run: bool) -> None:
+        if dry_run:
+            count = MediaTarget.objects.filter(
+                status=MediaTarget.Status.TOO_LONG
+            ).count()
+            self.stdout.write(f"Too long, to put back in the queue: {count}")
+            return
+        self.stdout.write(
+            f"Too long, put back in the queue: {requeue_too_long_targets()}"
+        )

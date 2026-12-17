@@ -47,3 +47,25 @@ class EnqueueMediaTargetsCommandTests(TestCase):
     def test_chunk_size_must_be_positive(self):
         with self.assertRaises(CommandError):
             self._run("--chunk-size", "0")
+
+    def test_reset_too_long_puts_targets_back_in_the_queue(self):
+        self._run()
+        MediaTarget.objects.update(status=MediaTarget.Status.TOO_LONG)
+
+        output = self._run("--reset-too-long")
+
+        self.assertIn("Too long, put back in the queue: 2", output)
+        self.assertFalse(
+            MediaTarget.objects.exclude(status=MediaTarget.Status.PENDING).exists()
+        )
+
+    def test_reset_too_long_in_a_dry_run_only_counts(self):
+        self._run()
+        MediaTarget.objects.update(status=MediaTarget.Status.TOO_LONG)
+
+        output = self._run("--reset-too-long", "--dry-run")
+
+        self.assertIn("Too long, to put back in the queue: 2", output)
+        self.assertEqual(
+            MediaTarget.objects.filter(status=MediaTarget.Status.TOO_LONG).count(), 2
+        )
