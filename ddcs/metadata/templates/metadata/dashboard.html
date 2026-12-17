@@ -259,6 +259,39 @@ scrape_pending_videos.delay()</code></pre>
         </tbody>
       </table>
     </div>
+
+    <div class="dashboard-card p-3">
+      <h2 class="h5">Media queue</h2>
+      <p class="dashboard-caveat">
+        Videos queued for downloading their video or slideshow to ddcs-store, by external workers. Live.
+        {% if media_max_duration %}Videos longer than {{ media_max_duration }} s are not downloaded.{% else %}No length limit (<code>MEDIA_MAX_DURATION_SECONDS</code>).{% endif %}
+        {% if media_queue.last_success_at %}Last stored: {{ media_queue.last_success_at|date:"Y-m-d H:i" }}.{% endif %}
+        {% if media_queue.leased %}Currently claimed by a worker: {{ media_queue.leased }}.{% endif %}
+      </p>
+      <p class="dashboard-caveat">
+        Stored: {{ media_queue.stored_files }} file{{ media_queue.stored_files|pluralize }}, {{ media_queue.stored_bytes|filesizeformat }}.
+      </p>
+      <table class="table table-sm">
+        <thead>
+          <tr>
+            <th>Status</th>
+            <th class="text-end">Videos</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in media_queue.by_status %}
+            <tr>
+              <td>{{ row.label }}</td>
+              <td class="text-end">{{ row.count }}</td>
+            </tr>
+          {% endfor %}
+          <tr>
+            <th>Total</th>
+            <th class="text-end">{{ media_queue.total }}</th>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </div>
 </body>
 </html>

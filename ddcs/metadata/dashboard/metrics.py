@@ -29,12 +29,14 @@ from django.db.models import (
     Q,
     QuerySet,
     SmallIntegerField,
+    Sum,
     When,
 )
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
 from ddcs.metadata.db import set_local_statement_timeout, set_local_work_mem
+from ddcs.metadata.media.models import MediaFile, MediaTarget
 from ddcs.metadata.models import (
     Keyword,
     ResearchAPIQueryTracker,
@@ -530,6 +532,42 @@ def _active_scraper_cooldown() -> ScraperCooldown | None:
     return {
         "until": until,
         "consecutive_aborts": get_cooldown()["consecutive_aborts"],
+    }
+
+
+class MediaQueue(TypedDict):
+    total: int
+    by_status: list[ScraperQueueStatus]
+    leased: int
+    last_success_at: datetime | None
+    # Files recorded as stored on ddcs-store, and their size in bytes.
+    stored_files: int
+    stored_bytes: int
+
+
+def get_media_queue() -> MediaQueue:
+    """Media queue size per status, and what is stored. Runs live."""
+    counts = dict(
+        MediaTarget.objects.values_list("status").annotate(n=Count("pk")).order_by()
+    )
+    last_success_at = MediaTarget.objects.filter(
+        status=MediaTarget.Status.SUCCESS
+    ).aggregate(last=Max("last_attempted_at"))["last"]
+    stored = MediaFile.objects.aggregate(files=Count("pk"), size=Sum("size_bytes"))
+    return {
+        "total": sum(counts.values()),
+        "by_status": [
+            {
+                "status": status.value,
+                "label": status.label,
+                "count": counts.get(status, 0),
+            }
+            for status in MediaTarget.Status
+        ],
+        "leased": MediaTarget.objects.filter(claimed_until__gt=timezone.now()).count(),
+        "last_success_at": last_success_at,
+        "stored_files": stored["files"],
+        "stored_bytes": stored["size"] or 0,
     }
 
 

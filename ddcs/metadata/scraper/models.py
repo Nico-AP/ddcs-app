@@ -181,6 +181,15 @@ class VideoInfosScraped(ScrapedDataModel):
         help_text='TikTok\'s language tag of the caption, e.g. "deu-DE".',
     )
     caption_is_auto_generated = models.BooleanField(null=True, blank=True)
+    caption_fetched_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text=(
+            "When TikTok was asked for the caption fields above (fetched or none "
+            "available). Older than the row when they were copied from an "
+            "earlier scrape."
+        ),
+    )
 
     # General information
     # Same information as APIVideoInfos.region_code, kept under the name the
