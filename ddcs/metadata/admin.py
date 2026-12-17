@@ -10,6 +10,7 @@ from import_export.forms import ExportForm
 from import_export.resources import ModelResource
 
 from ddcs.metadata.donations.models import DonationVideoInfos
+from ddcs.metadata.media.models import MediaFile, MediaTarget
 from ddcs.metadata.models import (
     DataOrigins,
     Keyword,
@@ -172,6 +173,11 @@ class VideoStatisticsScrapedInline(ReadOnlyInline):
     model = VideoStatisticsScraped
 
 
+class MediaFileInline(ReadOnlyInline):
+    model = MediaFile
+    fields = ("role", "index", "path", "size_bytes", "duration", "stored_at")
+
+
 class DonationVideoInfosInline(ReadOnlyInline):
     model = DonationVideoInfos
     fields = (
@@ -203,6 +209,7 @@ class TikTokVideoAdmin(ExportMixin, admin.ModelAdmin):
         APIVideoStatisticsInline,
         VideoInfosScrapedInline,
         VideoStatisticsScrapedInline,
+        MediaFileInline,
         DonationVideoInfosInline,
     )
     resource_classes = [TikTokVideoResource]
@@ -449,6 +456,88 @@ class ScrapeTargetAdmin(admin.ModelAdmin):
         return False
 
 
+@admin.register(MediaTarget)
+class MediaTargetAdmin(admin.ModelAdmin):
+    """Read-only view of the media queue.
+
+    Targets are created by the ``enqueue_media_targets`` command and updated
+    by ``ddcs.metadata.media.service``.
+    """
+
+    list_display = (
+        "video",
+        "status",
+        "priority",
+        "donor_count",
+        "last_interaction_at",
+        "from_window",
+        "from_datapods",
+        "page_attempts",
+        "download_attempts",
+        "compress_attempts",
+        "unavailable_checks",
+        "last_attempted_at",
+        "last_error_stage",
+        "last_error_type",
+        "tiktok_status_code",
+        "claimed_by",
+        "claimed_by_label",
+        "claimed_until",
+    )
+
+    # The table is large: everything below must stay index-backed.
+    list_filter = ("status",)
+    search_fields = ("video__id_tiktok__exact",)
+    search_help_text = "Full TikTok video ID (exact match)."
+    list_select_related = ("video", "claimed_by")
+    ordering = ("-pk",)
+    sortable_by = ()
+    show_full_result_count = False
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return False
+
+    def has_change_permission(self, request: HttpRequest, obj=None) -> bool:  # noqa: ANN001
+        return False
+
+
+@admin.register(MediaFile)
+class MediaFileAdmin(admin.ModelAdmin):
+    """Read-only view of the files stored on ddcs-store.
+
+    Rows are written by ``ddcs.metadata.media.service`` when a worker reports
+    a stored video or slideshow. They cannot be deleted here: the file on
+    ddcs-store would stay, with nothing pointing to it.
+    """
+
+    list_display = (
+        "path",
+        "role",
+        "index",
+        "size_bytes",
+        "duration",
+        "audio_mode",
+        "settings_id",
+        "stored_by_label",
+        "stored_at",
+    )
+    list_filter = ("role",)
+    search_fields = ("video__id_tiktok__exact",)
+    search_help_text = "Full TikTok video ID (exact match)."
+    ordering = ("-pk",)
+    sortable_by = ()
+    show_full_result_count = False
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return False
+
+    def has_change_permission(self, request: HttpRequest, obj=None) -> bool:  # noqa: ANN001
+        return False
+
+    def has_delete_permission(self, request: HttpRequest, obj=None) -> bool:  # noqa: ANN001
+        return False
+
+
 @admin.register(VideoInfosScraped)
 class VideoInfosScrapedAdmin(admin.ModelAdmin):
     """Read-only view of what the scraper stored for a video.
@@ -577,7 +666,7 @@ class DonationVideoInfosAdmin(admin.ModelAdmin):
         "updated_at",
     )
     list_filter = (InteractionInWindowFilter,)
-    search_fields = ("=video__id_tiktok",)
+    search_fields = ("video__id_tiktok__exact",)
     search_help_text = "Full TikTok video ID (exact match)."
     list_select_related = ("video",)
     ordering = ("-pk",)

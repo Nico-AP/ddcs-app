@@ -112,6 +112,7 @@ LOCAL_APPS = [
     "ddcs.metadata.research_api",
     "ddcs.metadata.donations",
     "ddcs.metadata.scraper",
+    "ddcs.metadata.media",
     "ddcs.reports",
 ]
 
@@ -447,6 +448,22 @@ TIKTOK_SCRAPER_UNAVAILABLE_MAX_CHECKS: int = env.int(
 TIKTOK_SCRAPER_EXTERNAL_LEASE_MINUTES: int = env.int(
     "TIKTOK_SCRAPER_EXTERNAL_LEASE_MINUTES", default=60
 )
+
+
+# Media queue (external media workers, see docs/9_media.md)
+# ------------------------------------------------------------------------------
+MEDIA_LEASE_MINUTES: int = env.int("MEDIA_LEASE_MINUTES", default=60)
+# Vids longer than this are not collected (status "too_long"). Unset: no limit.
+MEDIA_MAX_DURATION_SECONDS: int | None = env.int(
+    "MEDIA_MAX_DURATION_SECONDS", default=None
+)
+MEDIA_MAX_PAGE_ATTEMPTS: int = env.int("MEDIA_MAX_PAGE_ATTEMPTS", default=3)
+MEDIA_MAX_DOWNLOAD_ATTEMPTS: int = env.int("MEDIA_MAX_DOWNLOAD_ATTEMPTS", default=3)
+MEDIA_MAX_COMPRESS_ATTEMPTS: int = env.int("MEDIA_MAX_COMPRESS_ATTEMPTS", default=2)
+MEDIA_RETRY_AFTER_HOURS: int = env.int("MEDIA_RETRY_AFTER_HOURS", default=6)
+# Times a video TikTok reports as unavailable is checked in total before its target
+# stays "unavailable".
+MEDIA_UNAVAILABLE_MAX_CHECKS: int = env.int("MEDIA_UNAVAILABLE_MAX_CHECKS", default=3)
 
 
 # Metadata API
