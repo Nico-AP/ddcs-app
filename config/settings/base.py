@@ -112,6 +112,7 @@ LOCAL_APPS = [
     "ddcs.metadata.research_api",
     "ddcs.metadata.donations",
     "ddcs.metadata.scraper",
+    "ddcs.metadata.media",
     "ddcs.reports",
 ]
 

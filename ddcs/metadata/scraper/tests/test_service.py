@@ -521,6 +521,26 @@ class ScraperServiceCaptionTests(TestCase):
                 self.assertEqual(infos.voice_to_text, "")
                 self.assertEqual(ScrapeTarget.objects.get().status, Status.SUCCESS)
 
+    def test_caption_fetch_time_is_set_when_tiktok_was_asked(self):
+        cases = [
+            (_CAPTION, True, True),
+            (None, True, True),
+            (TikTokClientGetError("gone"), True, False),
+            (_CAPTION, False, False),
+        ]
+        for caption, fetch_captions, expect_time in cases:
+            with self.subTest(caption=caption, fetch_captions=fetch_captions):
+                VideoInfosScraped.objects.all().delete()
+                ScrapeTarget.objects.update(status=Status.PENDING)
+                service, _ = _service(
+                    _success(), caption=caption, fetch_captions=fetch_captions
+                )
+
+                service.scrape_batch(limit=10)
+
+                fetched_at = VideoInfosScraped.objects.get().caption_fetched_at
+                self.assertIs(fetched_at is not None, expect_time)
+
     def test_captions_switched_off(self):
         service, scraper = _service(_success(), caption=_CAPTION, fetch_captions=False)
 

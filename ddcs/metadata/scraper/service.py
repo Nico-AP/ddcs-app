@@ -878,6 +878,12 @@ class ScraperService:
         cls, target: ScrapeTarget, data: dict[str, Any], caption: dict[str, Any]
     ) -> None:
         video = target.video
+        caption_status = VideoInfosScraped.CaptionStatus
+        if caption.get("caption_status") in (
+            caption_status.FETCHED,
+            caption_status.NONE_AVAILABLE,
+        ):
+            caption = {"caption_fetched_at": timezone.now(), **caption}
         VideoInfosScraped.objects.create(
             video=video, **cls._clean_video(data), **caption
         )
