@@ -5,6 +5,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from ddcs.metadata.donations.models import DonationVideoInfos
 from ddcs.metadata.media.models import MediaFile, MediaTarget
 from ddcs.metadata.models import DataOrigins, TikTokVideo
 from ddcs.metadata.scraper.models import ScrapeTarget
@@ -113,3 +114,47 @@ class MediaAdminTests(TestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertTrue(MediaFile.objects.filter(pk=self.file.pk).exists())
+
+
+class DonationVideoInfosAdminTests(TestCase):
+    """The table has a row per donated video: the search must use the index."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = get_user_model().objects.create_superuser(
+            username="admin", email="admin@example.com", password="x"
+        )
+        for id_tiktok in (111, 1112):
+            video = TikTokVideo.objects.create(
+                id_tiktok=id_tiktok, added_by=DataOrigins.DONATION
+            )
+            DonationVideoInfos.objects.create(video=video)
+
+    def setUp(self):
+        self.client.force_login(self.admin)
+        self.url = reverse(
+            "admin:ddcs_metadata_donations_donationvideoinfos_changelist"
+        )
+
+    def _get(self, query: str) -> tuple:
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(self.url, {"q": query})
+        sqls = [
+            q["sql"] for q in ctx.captured_queries if "donationvideoinfos" in q["sql"]
+        ]
+        return response, sqls
+
+    def test_search_matches_id_exactly(self):
+        response, sqls = self._get("111")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [row.video.id_tiktok for row in response.context["cl"].result_list], [111]
+        )
+        self.assertFalse([s for s in sqls if " LIKE " in s.upper()])
+
+    def test_search_with_non_numeric_term_does_not_fail(self):
+        response, _ = self._get("abc")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(response.context["cl"].result_list), [])

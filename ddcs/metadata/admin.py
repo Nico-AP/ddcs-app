@@ -666,7 +666,7 @@ class DonationVideoInfosAdmin(admin.ModelAdmin):
         "updated_at",
     )
     list_filter = (InteractionInWindowFilter,)
-    search_fields = ("=video__id_tiktok",)
+    search_fields = ("video__id_tiktok__exact",)
     search_help_text = "Full TikTok video ID (exact match)."
     list_select_related = ("video",)
     ordering = ("-pk",)
