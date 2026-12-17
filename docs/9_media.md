@@ -27,13 +27,14 @@ Targets are handed out by `priority` (the same for all when created), then
 by number of donors, then by the last interaction in the study period.
 Videos only in Datapods have neither and come last within their priority.
 
-| Status        | Meaning                                                                                                                    |
-|---------------|----------------------------------------------------------------------------------------------------------------------------|
-| `pending`     | Not collected yet                                                                                                          |
-| `success`     | Stored. Final.                                                                                                             |
-| `failed`      | Failed while loading the page, downloading or compressing. Tried again later, until that stage's attempt limit is reached. |
-| `unavailable` | TikTok reports the video as gone or private. Checked again a few times, since this can be temporary.                       |
-| `too_long`    | Longer than `MEDIA_MAX_DURATION_SECONDS`, if set                                                                           |
+| Status        | Meaning                                                                                                 |
+|---------------|---------------------------------------------------------------------------------------------------------|
+| `pending`     | Not collected yet                                                                                       |
+| `success`     | Stored. Final.                                                                                          |
+| `failed`      | Failed while loading the page, downloading or compressing. Tried again after `MEDIA_RETRY_AFTER_HOURS`. |
+| `gave_up`     | Failed as often as its stage's attempt limit allows. Not tried again.                                   |
+| `unavailable` | TikTok reports the video as gone or private. Checked again a few times, since this can be temporary.    |
+| `too_long`    | Longer than `MEDIA_MAX_DURATION_SECONDS`, if set                                                        |
 
 
 ## What is stored
@@ -63,7 +64,8 @@ detail at `/api/docs/`:
   `MEDIA_LEASE_MINUTES` and returns where to upload each one.
 - `POST /metadata/api/v1/tiktok/media-targets/results/` reports each video
   as `success` (with the stored files), `unavailable`, `failed`,
-  `too_long`, or `released` (not worked on; back to the queue).
+  `too_long`, or `released` (not worked on; back to the queue), at most 10
+  videos per request.
 
 Several workers may share an account, but each needs its own `scraper_id`:
 results are accepted only from the account and `scraper_id` that claimed

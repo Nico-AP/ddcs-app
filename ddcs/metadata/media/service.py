@@ -153,8 +153,9 @@ def _due_querysets(now: datetime) -> list[QuerySet[MediaTarget]]:
 
     Read separately so that each read follows one of the queue indexes
     (``MediaTarget.Meta.indexes``) and stops after the rows needed. A failed
-    target is due once ``MEDIA_RETRY_AFTER_HOURS`` have passed, unless one
-    of its stages reached its attempt limit.
+    target is due once ``MEDIA_RETRY_AFTER_HOURS`` have passed. One whose
+    stage reached its attempt limit is ``gave_up`` instead; the limits are
+    checked here too, for targets that failed before a limit was lowered.
     """
     lease_free = Q(claimed_until__isnull=True) | Q(claimed_until__lt=now)
     retry_after = timedelta(hours=settings.MEDIA_RETRY_AFTER_HOURS)
@@ -358,11 +359,12 @@ def videos_needing_caption(video_pks: Sequence[int]) -> set[int]:
 # released the target: not worked on, e.g. because TikTok blocked the worker
 # or the upload failed, so back to the queue without counting an attempt.
 RELEASED = "released"
+# ``gave_up`` is the app's decision after a ``failed``, not a report.
 OUTCOME_CHOICES = [
     *(
         choice
         for choice in MediaTarget.Status.choices
-        if choice[0] != MediaTarget.Status.PENDING
+        if choice[0] not in (MediaTarget.Status.PENDING, MediaTarget.Status.GAVE_UP)
     ),
     (RELEASED, "Released"),
 ]
@@ -394,6 +396,14 @@ _STAGE_ATTEMPTS = {
 }
 
 
+def _max_attempts(stage: MediaTarget.Stage) -> int:
+    return {
+        MediaTarget.Stage.PAGE: settings.MEDIA_MAX_PAGE_ATTEMPTS,
+        MediaTarget.Stage.DOWNLOAD: settings.MEDIA_MAX_DOWNLOAD_ATTEMPTS,
+        MediaTarget.Stage.COMPRESS: settings.MEDIA_MAX_COMPRESS_ATTEMPTS,
+    }[stage]
+
+
 def _finish(  # noqa: PLR0913
     target: MediaTarget,
     status: MediaTarget.Status,
@@ -403,11 +413,17 @@ def _finish(  # noqa: PLR0913
     error_msg: str = "",
     tiktok_status_code: int | None = None,
 ) -> None:
-    """Record the end of an attempt; the lease ends, who held it stays on record."""
+    """Record the end of an attempt; the lease ends, who held it stays on record.
+
+    A failure that brings its stage to the attempt limit gives the target up.
+    """
     target.status = status
     if stage:
         attempts = _STAGE_ATTEMPTS[MediaTarget.Stage(stage)]
-        setattr(target, attempts, getattr(target, attempts) + 1)
+        count = getattr(target, attempts) + 1
+        setattr(target, attempts, count)
+        if count >= _max_attempts(MediaTarget.Stage(stage)):
+            target.status = MediaTarget.Status.GAVE_UP
     if status == MediaTarget.Status.UNAVAILABLE:
         target.unavailable_checks += 1
     target.last_attempted_at = timezone.now()

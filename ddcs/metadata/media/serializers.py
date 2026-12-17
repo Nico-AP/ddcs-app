@@ -69,9 +69,10 @@ class MediaTargetClaimResponseSerializer(serializers.Serializer):
     results = ClaimedMediaTargetSerializer(many=True)
 
 
-# A success carries a whole itemStruct and possibly a caption file, so
-# requests get large quickly.
-MAX_RESULTS_PER_REQUEST = 50
+# A success carries a whole itemStruct (tens of KB, more for slideshows) and
+# possibly a caption file. Django refuses request bodies over
+# DATA_UPLOAD_MAX_MEMORY_SIZE (2.5 MB), which 50 results can exceed.
+MAX_RESULTS_PER_REQUEST = 10
 
 
 class MediaFileReportSerializer(serializers.Serializer):
@@ -220,7 +221,7 @@ def _validate_media(id_tiktok: int, media: dict[str, Any]) -> None:
             )
         numbers.append(number)
     images = sorted(number for number in numbers if number)
-    if images != list(range(1, len(images) + 1)) or numbers.count(0) > 1:
+    if not images or images != list(range(1, len(images) + 1)) or numbers.count(0) > 1:
         raise serializers.ValidationError(
             {"media": "A slideshow is images numbered from 1, plus at most one audio."}
         )

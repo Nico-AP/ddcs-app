@@ -20,6 +20,9 @@ class MediaTarget(models.Model):
         UNAVAILABLE = "unavailable"
         # Retried until the attempt limit of the failing stage is reached.
         FAILED = "failed"
+        # Failed again once the failing stage reached its attempt limit: no
+        # longer retried, and out of the queue's indexes.
+        GAVE_UP = "gave_up"
         # Longer than ``MEDIA_MAX_DURATION_SECONDS``.
         TOO_LONG = "too_long"
 

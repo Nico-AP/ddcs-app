@@ -54,7 +54,7 @@ class Migration(migrations.Migration):
                 ('last_interaction_at', models.DateTimeField(blank=True, help_text='Most recent view, like or bookmark within the study window.', null=True)),
                 ('from_window', models.BooleanField(default=False, help_text='Watched, liked or bookmarked within the study window.')),
                 ('from_datapods', models.BooleanField(default=False, help_text='Part of Datapods.')),
-                ('status', models.CharField(choices=[('pending', 'Pending'), ('success', 'Success'), ('unavailable', 'Unavailable'), ('failed', 'Failed'), ('too_long', 'Too Long')], default='pending', max_length=16)),
+                ('status', models.CharField(choices=[('pending', 'Pending'), ('success', 'Success'), ('unavailable', 'Unavailable'), ('failed', 'Failed'), ('gave_up', 'Gave Up'), ('too_long', 'Too Long')], default='pending', max_length=16)),
                 ('page_attempts', models.PositiveSmallIntegerField(default=0)),
                 ('download_attempts', models.PositiveSmallIntegerField(default=0)),
                 ('compress_attempts', models.PositiveSmallIntegerField(default=0)),

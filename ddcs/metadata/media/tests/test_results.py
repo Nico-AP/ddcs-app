@@ -60,7 +60,7 @@ def _slideshow_file(name: str, role: str = "image") -> dict:
     }
 
 
-@override_settings(MEDIA_UNAVAILABLE_MAX_CHECKS=3)
+@override_settings(MEDIA_UNAVAILABLE_MAX_CHECKS=3, MEDIA_MAX_DOWNLOAD_ATTEMPTS=3)
 class MediaResultsViewTests(APITestCase):
     def setUp(self):
         self.url = reverse("metadata:mediatarget-results")
@@ -155,6 +155,10 @@ class MediaResultsViewTests(APITestCase):
                 "kind": "slideshow",
                 "files": [_slideshow_file("01.jpg"), _slideshow_file("03.jpg")],
             },
+            "audio without images": {
+                "kind": "slideshow",
+                "files": [_slideshow_file("audio.mp3", role="audio")],
+            },
             "audio marked as image": {
                 "kind": "slideshow",
                 "files": [_slideshow_file("01.jpg"), _slideshow_file("audio.mp3")],
@@ -217,6 +221,16 @@ class MediaResultsViewTests(APITestCase):
             ("compress", "FFmpegError"),
         )
         self.assertIsNone(self.target.claimed_until)
+
+    def test_failure_at_the_stage_limit_gives_the_target_up(self):
+        self.target.download_attempts = 2
+        self.target.save()
+
+        self._submit(outcome="failed", error_stage="download")
+
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.status, Status.GAVE_UP)
+        self.assertEqual(self.target.download_attempts, 3)
 
     def test_failure_needs_a_stage(self):
         entry = self._submit(outcome="failed")
