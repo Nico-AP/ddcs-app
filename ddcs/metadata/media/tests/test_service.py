@@ -4,9 +4,13 @@ from django.test import TestCase
 
 from ddcs.metadata.donations.models import DonationVideoInfos
 from ddcs.metadata.media.models import MediaTarget
-from ddcs.metadata.media.service import BASELINE_PRIORITY, enqueue_media_targets
+from ddcs.metadata.media.service import (
+    BASELINE_PRIORITY,
+    enqueue_media_targets,
+    videos_needing_caption,
+)
 from ddcs.metadata.models import DataOrigins, TikTokVideo
-from ddcs.metadata.scraper.models import ScrapeTarget
+from ddcs.metadata.scraper.models import ScrapeTarget, VideoInfosScraped
 
 IN_WINDOW = datetime(2026, 8, 1, tzinfo=UTC)
 BEFORE_WINDOW = datetime(2026, 5, 1, tzinfo=UTC)
@@ -94,3 +98,29 @@ class EnqueueMediaTargetsTests(TestCase):
 
         self.assertEqual(result.created, 1)
         self.assertFalse(MediaTarget.objects.exists())
+
+
+class VideosNeedingCaptionTests(TestCase):
+    def _scraped(self, video: TikTokVideo, caption_status: str) -> None:
+        VideoInfosScraped.objects.create(video=video, caption_status=caption_status)
+
+    def test_newest_scrape_decides(self):
+        status = VideoInfosScraped.CaptionStatus
+        cases = {
+            (): True,
+            (status.NOT_REQUESTED,): True,
+            (status.FAILED,): True,
+            (status.FETCHED,): False,
+            (status.NONE_AVAILABLE,): False,
+            (status.FAILED, status.FETCHED): False,
+            (status.FETCHED, status.FAILED): True,
+        }
+        for id_tiktok, (statuses, expected) in enumerate(cases.items(), start=1):
+            with self.subTest(statuses=statuses):
+                video = _video(id_tiktok)
+                for caption_status in statuses:
+                    self._scraped(video, caption_status)
+
+                needed = videos_needing_caption([video.pk])
+
+                self.assertIs(video.pk in needed, expected)

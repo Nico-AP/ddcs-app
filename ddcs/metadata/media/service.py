@@ -281,3 +281,44 @@ def requeue_too_long_targets() -> int:
     return MediaTarget.objects.filter(status=MediaTarget.Status.TOO_LONG).update(
         status=MediaTarget.Status.PENDING, updated_at=timezone.now()
     )
+
+
+# Files are spread over this many subfolders per kind, by video ID.
+_SHARDS = 1000
+
+
+def media_paths(id_tiktok: int) -> dict[str, str]:
+    """Where a worker stores a video's files, relative to the media root.
+
+    ``video`` is the compressed video's file. A slideshow's files go into
+    ``slideshow_dir``: its images as ``<id>_01.<ext>``, ``<id>_02.<ext>``,
+    ... and its music as ``<id>_audio.<ext>``, each in the format TikTok
+    served it in.
+    """
+    shard = f"{id_tiktok % _SHARDS:03d}"
+    return {
+        "video": f"videos/{shard}/{id_tiktok}_360p_1fps.mp4",
+        "slideshow_dir": f"slideshows/{shard}/{id_tiktok}/",
+    }
+
+
+def videos_needing_caption(video_pks: Sequence[int]) -> set[int]:
+    """The videos whose caption is still to be fetched.
+
+    That is the case when the video's newest scrape didn't ask TikTok for a
+    caption or failed to download it, or when it has no scrape yet. A
+    scrape that found none, or fetched one, settles it.
+    """
+    settled = (
+        VideoInfosScraped.CaptionStatus.FETCHED,
+        VideoInfosScraped.CaptionStatus.NONE_AVAILABLE,
+    )
+    newest_status: dict[int, str] = {}
+    rows = (
+        VideoInfosScraped.objects.filter(video_id__in=video_pks)
+        .order_by("video_id", "-created_at", "-id")
+        .values_list("video_id", "caption_status")
+    )
+    for video_id, caption_status in rows:
+        newest_status.setdefault(video_id, caption_status)
+    return {pk for pk in video_pks if newest_status.get(pk) not in settled}
